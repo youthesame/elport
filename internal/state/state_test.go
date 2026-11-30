@@ -140,3 +140,84 @@ func TestStatePreservesLarge64BitIntegerAndResets0600Perm(t *testing.T) {
 		}
 	}
 }
+
+func TestListEntriesDecodesIdentityAndSkipsNonStateFiles(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	if entries, err := state.ListEntries(); err != nil || entries != nil {
+		t.Fatalf("missing dir = (%v, %v), want (nil, nil)", entries, err)
+	}
+
+	base := "https://elab.example.test"
+	if err := state.Save(base, "experiments", "7", map[string]any{"path": "/w/a.md", "base_url": base, "entity": "experiments", "id": 7}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Save(base, "items", "8", map[string]any{"path": "/w/b.md"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Save(base, "items", "9", map[string]any{"path": "/w/c.md", "base_url": base, "entity": "items", "id": 10}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Save(base, "items", "11", map[string]any{"path": 5, "base_url": true, "id": "x"}); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := state.Dir(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt := state.Key(base, "items", "12")
+	for name, content := range map[string]string{
+		corrupt:                             "{corrupt",
+		"." + corrupt + ".tmp":              `{"path":"/w/a.md"}`,
+		state.Key(base, "x", "1") + ".lock": "",
+		"notakey":                           `{"path":"/w/a.md"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, state.Key(base, "items", "13")), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := state.ListEntries()
+	if err != nil {
+		t.Fatalf("ListEntries: %v", err)
+	}
+	want := map[string]state.Entry{
+		state.Key(base, "experiments", "7"): {Path: "/w/a.md", BaseURL: base, Entity: "experiments", ID: 7},
+		state.Key(base, "items", "8"):       {Path: "/w/b.md"},
+		state.Key(base, "items", "9"):       {Path: "/w/c.md", BaseURL: base, Entity: "items", ID: 10},
+		state.Key(base, "items", "11"):      {},
+	}
+	if len(entries) != len(want) {
+		t.Fatalf("entries = %#v, want %d", entries, len(want))
+	}
+	for i, e := range entries {
+		key := filepath.Base(e.StatePath)
+		if i > 0 && filepath.Base(entries[i-1].StatePath) >= key {
+			t.Fatalf("entries not sorted: %#v", entries)
+		}
+		w, ok := want[key]
+		if !ok {
+			t.Fatalf("unexpected entry %#v", e)
+		}
+		w.StatePath = filepath.Join(dir, key)
+		if e != w {
+			t.Errorf("entry = %#v, want %#v", e, w)
+		}
+	}
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		p := filepath.Join(dir, state.Key(base, "experiments", "7"))
+		if err := os.Chmod(p, 0); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(p, 0o600) }()
+		if _, err := state.ListEntries(); err == nil {
+			t.Fatal("expected unreadable state file to fail ListEntries")
+		}
+	}
+}

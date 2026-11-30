@@ -47,6 +47,7 @@ type writeFakeAPI struct {
 	patchTransform func(payload map[string]any) map[string]any
 	onGet          func(entity string, eid int)
 	onUpload       func(entity string, eid int, name string)
+	failGetOnce    bool
 	failUploadOnce bool
 	failPatchOnce  bool
 	failVerifyOnce bool
@@ -83,6 +84,10 @@ func (f *writeFakeAPI) Get(_ context.Context, entity string, eid int) (map[strin
 	f.calls = append(f.calls, fmt.Sprintf("get:%s/%d", entity, eid))
 	if f.onGet != nil {
 		f.onGet(entity, eid)
+	}
+	if f.failGetOnce {
+		f.failGetOnce = false
+		return nil, errors.New("get failed")
 	}
 	if len(f.getQueue) > 0 {
 		doc := f.getQueue[0]

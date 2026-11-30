@@ -19,7 +19,6 @@ import (
 	"github.com/youthesame/elport/internal/frontmatter"
 	"github.com/youthesame/elport/internal/state"
 	"github.com/youthesame/elport/internal/sync"
-	"github.com/youthesame/elport/internal/transclude"
 )
 
 const titleLimit = 50
@@ -108,17 +107,16 @@ func runNew(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env
 	if err := sync.AtomicWriteDoc(outPath, frontmatter.Render(meta, "")); err != nil {
 		return err
 	}
-	if err := sync.MarkCreated(c.Root(), cmd.Entity, eid, false); err != nil {
+	if err := sync.MarkCreated(c.Root(), cmd.Entity, eid, false, outPath); err != nil {
 		return err
 	}
 	remoteDoc, err := c.Get(ctx, cmd.Entity, eid)
 	if err != nil {
 		return err
 	}
-	if err := state.Save(c.Root(), cmd.Entity, strconv.Itoa(eid), map[string]any{
+	if err := sync.SaveState(c.Root(), cmd.Entity, eid, outPath, map[string]any{
 		"remote_base": strVal(remoteDoc, "body"),
 		"local_base":  "",
-		"path":        transclude.ResolveNonStrict(outPath),
 	}); err != nil {
 		return err
 	}

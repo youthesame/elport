@@ -2,6 +2,8 @@
 
 A document maps to one entity, and the local file is the source of truth. push overwrites the remote body, after
 checking that nobody changed it since your last sync.
+The first push of a document without `id:` creates the entity and writes `id:` into the front matter; if `id:`
+later goes missing, push refuses to create a duplicate until you restore it or delete the base it names.
 
 ## The loop
 

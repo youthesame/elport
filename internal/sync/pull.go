@@ -90,7 +90,7 @@ func Pull(ctx context.Context, docPath string, api API, cfg *config.Data, profil
 				updated[k] = v
 			}
 			updated["meta_base"] = newBase
-			if err := state.Save(baseURL, doc.Entity, strconv.Itoa(doc.ID), updated); err != nil {
+			if err := SaveState(baseURL, doc.Entity, doc.ID, "", updated); err != nil {
 				return "", err
 			}
 		}
@@ -145,7 +145,7 @@ func Pull(ctx context.Context, docPath string, api API, cfg *config.Data, profil
 			updated[k] = v
 		}
 		updated["meta_base"] = newBase
-		if err := state.Save(baseURL, doc.Entity, strconv.Itoa(doc.ID), updated); err != nil {
+		if err := SaveState(baseURL, doc.Entity, doc.ID, "", updated); err != nil {
 			return "", err
 		}
 		return UpToDate, nil
@@ -252,7 +252,6 @@ func Pull(ctx context.Context, docPath string, api API, cfg *config.Data, profil
 		"local_base":   string(source),
 		"meta_base":    newBase,
 		"content_type": 2,
-		"path":         transclude.ResolveNonStrict(docPath),
 	}
 	for k, v := range carriedState(saved) {
 		record[k] = v
@@ -261,7 +260,7 @@ func Pull(ctx context.Context, docPath string, api API, cfg *config.Data, profil
 	if len(remembered) > 0 {
 		record["remote_paths"] = remembered
 	}
-	if err := state.Save(baseURL, doc.Entity, strconv.Itoa(doc.ID), record); err != nil {
+	if err := SaveState(baseURL, doc.Entity, doc.ID, docPath, record); err != nil {
 		return "", err
 	}
 
