@@ -2,7 +2,6 @@ package sync
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -310,11 +309,7 @@ func isTeamAdminFor(identity map[string]any, teamVal any) bool {
 }
 
 func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts PushOptions, stdout, stderr io.Writer) (string, error) {
-	initialRaw, err := os.ReadFile(docPath)
-	if err != nil {
-		return "", err
-	}
-	doc, err := parseDocumentBytes(docPath, initialRaw, cfg)
+	doc, err := ReadDocument(docPath, cfg)
 	if err != nil {
 		return "", err
 	}
@@ -715,21 +710,6 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 	pendingCreate := saved != nil && truthyField(saved, "pending_create")
 	eid := doc.ID
 	if !doc.HasID {
-		unlockPath, err := state.LockPath(transclude.ResolveNonStrict(docPath))
-		if err != nil {
-			return "", err
-		}
-		defer unlockPath()
-		currentRaw, err := os.ReadFile(docPath)
-		if err != nil {
-			return "", err
-		}
-		if !bytes.Equal(currentRaw, initialRaw) {
-			return "", errors.New("local document changed before creation; re-run 'elport push'")
-		}
-		if err := CheckTrackedPath(baseURL, docPath, doc.Entity); err != nil {
-			return "", err
-		}
 		title := strField(meta.Values, "title")
 		if title == "" {
 			title = PathStem(filepath.Base(docPath))
@@ -762,7 +742,6 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 		if err != nil {
 			return "", fmt.Errorf("created %s/%d, but failed to save local state: %w", doc.Entity, eid, err)
 		}
-		unlockPath()
 		remote = &Remote{API: api, Entity: doc.Entity, ID: eid, BaseURL: baseURL}
 		if targetCT == 1 {
 			createdDoc, gerr := remote.Get(ctx)

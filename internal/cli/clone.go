@@ -19,7 +19,6 @@ import (
 	"github.com/youthesame/elport/internal/frontmatter"
 	"github.com/youthesame/elport/internal/state"
 	"github.com/youthesame/elport/internal/sync"
-	"github.com/youthesame/elport/internal/transclude"
 )
 
 const titleLimit = 50
@@ -85,11 +84,6 @@ func runNew(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env
 	if cmd.Format == "html" {
 		meta.Set("format", "html")
 	}
-	unlockPath, err := state.LockPath(transclude.ResolveNonStrict(outPath))
-	if err != nil {
-		return err
-	}
-	defer unlockPath()
 	if err := sync.WriteNewDocNoClobber(outPath, frontmatter.Render(meta, "")); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return fmt.Errorf("output already exists: %s\nto create an entity from an existing note, run: elport push %s", outPath, outPath)
@@ -116,7 +110,6 @@ func runNew(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env
 	if err := sync.MarkCreated(c.Root(), cmd.Entity, eid, false, outPath); err != nil {
 		return err
 	}
-	unlockPath()
 	remoteDoc, err := c.Get(ctx, cmd.Entity, eid)
 	if err != nil {
 		return err
@@ -179,9 +172,6 @@ func cloneTo(
 		saved, _ := state.Load(c.Root(), entity, strconv.Itoa(eid))
 		if _, hasPP := sync.PendingPublish(saved); sync.IsRegisteredHTML(saved) || hasPP {
 			return "", fmt.Errorf("%s/%d is published in html format from %s; edit that document and run 'elport diff' or 'elport push' there", entity, eid, whereSaved(saved))
-		}
-		if !sync.HasBase(saved) || sync.IsPendingCreate(saved) {
-			return "", fmt.Errorf("%s/%d already has an unfinished working copy at %s; retry 'elport push' there (to start over, delete its base: %s)", entity, eid, whereSaved(saved), basePath)
 		}
 		return "", fmt.Errorf("%s/%d already has a working copy at %s; pull there instead (to start over, delete its base: %s)", entity, eid, whereSaved(saved), basePath)
 	}

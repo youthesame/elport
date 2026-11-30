@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	gosync "sync"
 	"testing"
 
 	"github.com/youthesame/elport/internal/config"
@@ -95,10 +94,6 @@ func refuseDuplicateCreate(t *testing.T, docPath string, api *writeFakeAPI, want
 			}
 		}
 	}
-	var out, errBuf bytes.Buffer
-	if _, err := sync.Status(context.Background(), docPath, api, cfg, "", &out, &errBuf); err == nil || !strings.Contains(err.Error(), "already tracked") {
-		t.Fatalf("status must refuse an id-less document at a tracked path, got %v", err)
-	}
 	if len(api.calls) != before {
 		t.Fatalf("refusal must make no API calls, got %v", api.calls[before:])
 	}
@@ -122,6 +117,11 @@ func TestPushRefusesDuplicateCreateWhenIDStripped(t *testing.T) {
 			}
 			api := newWriteFakeAPI()
 			cfg := testConfig()
+			resolved := transclude.ResolveNonStrict(docPath)
+			other := "https://other.example"
+			if err := state.Save(other, "experiments", "5", map[string]any{"path": resolved, "base_url": other, "entity": "experiments", "id": 5}); err != nil {
+				t.Fatal(err)
+			}
 
 			summary, out, err := push(docPath, api, cfg, sync.PushOptions{})
 			if err != nil {
@@ -150,7 +150,7 @@ func TestPushRefusesDuplicateCreateWhenIDStripped(t *testing.T) {
 
 			stripIdentity(t, "experiments", "42")
 			setDocID(t, docPath, nil)
-			refuseDuplicateCreate(t, docPath, api, "already tracked by an existing entity", "restore 'id:'", statePathFor(t, "experiments", "42"))
+			refuseDuplicateCreate(t, docPath, api, "already tracked by an existing base", "restore 'id:'", statePathFor(t, "experiments", "42"))
 			if _, _, err := push(docPath, api, cfg, sync.PushOptions{}); strings.Contains(err.Error(), "experiments/42") || strings.Contains(err.Error(), "id: 42") {
 				t.Fatalf("unverified state must not claim an id: %v", err)
 			}
@@ -170,6 +170,14 @@ func TestPushRefusesDuplicateCreateWhenIDStripped(t *testing.T) {
 			if len(api.created) != 2 {
 				t.Fatalf("deleting the base must allow a new entity, created=%v", api.created)
 			}
+			if err := os.Remove(statePathFor(t, "experiments", "43")); err != nil {
+				t.Fatal(err)
+			}
+			setDocID(t, docPath, nil)
+			if err := state.Save(trackedBase, "items", "7", map[string]any{"path": resolved, "base_url": trackedBase + "/", "entity": "items", "id": 7}); err != nil {
+				t.Fatal(err)
+			}
+			refuseDuplicateCreate(t, docPath, api, "already tracked for items/7", "restore 'id: 7, entity: items'")
 		})
 	}
 }
@@ -192,127 +200,6 @@ func TestPullUpgradesLegacyStateIdentity(t *testing.T) {
 		t.Fatalf("pull: %v", err)
 	}
 	assertIdentity(t, "experiments", "42", docPath)
-}
-
-func TestPushTrackedPathAcrossServersAndIdentityChecks(t *testing.T) {
-	setIsolatedHome(t)
-	dir := t.TempDir()
-	docPath := filepath.Join(dir, "report.md")
-	resolved := transclude.ResolveNonStrict(docPath)
-	if err := os.WriteFile(docPath, []byte("---\ntitle: Multi\n---\n\nbody\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	api := newWriteFakeAPI()
-	other := "https://other.example"
-	if err := state.Save(other, "experiments", "5", map[string]any{"path": resolved, "base_url": other, "entity": "experiments", "id": 5}); err != nil {
-		t.Fatal(err)
-	}
-	sub := trackedBase + "/sub"
-	if err := state.Save(sub, "experiments", "6", map[string]any{"path": resolved, "base_url": sub, "entity": "experiments", "id": 6}); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := push(docPath, api, testConfig(), sync.PushOptions{}); err != nil || len(api.created) != 1 {
-		t.Fatalf("verified state for another server or path must not block this server: err=%v created=%v", err, api.created)
-	}
-	if err := os.Remove(statePathFor(t, "experiments", "42")); err != nil {
-		t.Fatal(err)
-	}
-	setDocID(t, docPath, nil)
-
-	portBase := "https://E.EXAMPLE:443/"
-	if err := state.Save(portBase, "experiments", "12", map[string]any{"path": resolved, "base_url": portBase, "entity": "experiments", "id": 12}); err != nil {
-		t.Fatal(err)
-	}
-	refuseDuplicateCreate(t, docPath, api, "already tracked for experiments/12", "restore 'id: 12' in front matter with base_url https://E.EXAMPLE:443")
-	p12, err := state.Path(portBase, "experiments", "12")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(p12); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := state.Save(trackedBase, "items", "7", map[string]any{"path": resolved, "base_url": trackedBase + "/", "entity": "items", "id": 7}); err != nil {
-		t.Fatal(err)
-	}
-	refuseDuplicateCreate(t, docPath, api, "already tracked for items/7", "restore 'id: 7, entity: items'")
-
-	if err := os.Remove(statePathFor(t, "items", "7")); err != nil {
-		t.Fatal(err)
-	}
-	if err := state.Save(trackedBase, "experiments", "9", map[string]any{"path": resolved, "base_url": trackedBase, "entity": "experiments", "id": 99}); err != nil {
-		t.Fatal(err)
-	}
-	refuseDuplicateCreate(t, docPath, api, "already tracked by an existing entity")
-
-	if err := state.Save(trackedBase, "experiments", "8", map[string]any{"path": resolved, "base_url": trackedBase, "entity": "experiments", "id": 8}); err != nil {
-		t.Fatal(err)
-	}
-	p8, p9 := statePathFor(t, "experiments", "8"), statePathFor(t, "experiments", "9")
-	first, second, labels := p8, p9, "experiments/8, unknown entity"
-	if p9 < p8 {
-		first, second, labels = p9, p8, "unknown entity, experiments/8"
-	}
-	refuseDuplicateCreate(t, docPath, api, "tracked by 2 entities ("+labels+")", "delete their bases", first+", "+second)
-}
-
-func runConcurrentCreates(t *testing.T, firstPath, secondPath string) (*writeFakeAPI, error) {
-	t.Helper()
-	api := newWriteFakeAPI()
-	cfg := testConfig()
-	inCreate := make(chan struct{})
-	release := make(chan struct{})
-	var createCalls int
-	var createMu gosync.Mutex
-	var contendOnce gosync.Once
-	api.onCreate = func() {
-		createMu.Lock()
-		createCalls++
-		n := createCalls
-		createMu.Unlock()
-		if n == 1 {
-			close(inCreate)
-			<-release
-			return
-		}
-		contendOnce.Do(func() { close(release) })
-	}
-	restore := state.OnLockContendForTest(func() {
-		contendOnce.Do(func() { close(release) })
-	})
-	defer restore()
-
-	firstDone := make(chan error, 1)
-	go func() {
-		_, _, err := push(firstPath, api, cfg, sync.PushOptions{})
-		firstDone <- err
-	}()
-	select {
-	case <-inCreate:
-	case err := <-firstDone:
-		t.Fatalf("first push finished before Create: %v", err)
-	}
-	_, _, secondErr := push(secondPath, api, cfg, sync.PushOptions{})
-	if err := <-firstDone; err != nil {
-		t.Fatalf("first push: %v", err)
-	}
-	return api, secondErr
-}
-
-func TestConcurrentIDLessPushCreatesOnce(t *testing.T) {
-	setIsolatedHome(t)
-	dir := t.TempDir()
-	docPath := filepath.Join(dir, "report.md")
-	if err := os.WriteFile(docPath, []byte("---\ntitle: Race\n---\n\nbody\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	api, secondErr := runConcurrentCreates(t, docPath, docPath)
-	if secondErr == nil || !strings.Contains(secondErr.Error(), "local document changed before creation") {
-		t.Fatalf("second push must refuse, got %v", secondErr)
-	}
-	if len(api.created) != 1 {
-		t.Fatalf("expected exactly 1 create, got %v", api.created)
-	}
 }
 
 func TestInterruptedCreateKeepsTrackedPath(t *testing.T) {
@@ -344,10 +231,6 @@ func TestInterruptedCreateKeepsTrackedPath(t *testing.T) {
 			assertIdentity(t, "experiments", "42", docPath)
 			saved, _ := state.Load(trackedBase, "experiments", "42")
 			if tc.header != "" {
-				var so, se bytes.Buffer
-				if _, err := sync.Status(context.Background(), docPath, api, testConfig(), "", &so, &se); err != nil {
-					t.Fatalf("status on sparse html state: %v", err)
-				}
 				if _, hasPP := sync.PendingPublish(saved); sync.HasBase(saved) || sync.IsRegisteredHTML(saved) || hasPP {
 					t.Fatalf("interrupted html create must leave sparse state, got %#v", saved)
 				}
@@ -365,108 +248,5 @@ func TestInterruptedCreateKeepsTrackedPath(t *testing.T) {
 				t.Fatalf("retry must not create again, created=%v", api.created)
 			}
 		})
-	}
-}
-
-func TestCaseInsensitivePathGuardAndLock(t *testing.T) {
-	setIsolatedHome(t)
-	dir := t.TempDir()
-	lowerPath := filepath.Join(dir, "report.md")
-	upperPath := filepath.Join(dir, "REPORT.md")
-	if err := os.WriteFile(lowerPath, []byte("---\ntitle: Case\n---\n\nbody\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	lInfo, lErr := os.Stat(lowerPath)
-	uInfo, uErr := os.Stat(upperPath)
-	if lErr != nil || uErr != nil || !os.SameFile(lInfo, uInfo) {
-		t.Skip("filesystem is case-sensitive")
-	}
-
-	api, secondErr := runConcurrentCreates(t, lowerPath, upperPath)
-	if secondErr == nil {
-		t.Fatal("concurrent push via upper-case spelling must refuse")
-	}
-	if len(api.created) != 1 {
-		t.Fatalf("expected exactly 1 create across case aliases, got %v", api.created)
-	}
-
-	setDocID(t, lowerPath, nil)
-	refuseDuplicateCreate(t, upperPath, api, "already tracked for experiments/42", "restore 'id: 42'")
-}
-
-func TestUnicodeNormalizationPathGuardAndLock(t *testing.T) {
-	setIsolatedHome(t)
-	dir := t.TempDir()
-	nfcPath := filepath.Join(dir, "caf\u00e9.md")
-	nfdPath := filepath.Join(dir, "cafe\u0301.md")
-	if err := os.WriteFile(nfcPath, []byte("---\ntitle: Cafe\n---\n\nbody\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cInfo, cErr := os.Stat(nfcPath)
-	dInfo, dErr := os.Stat(nfdPath)
-	if cErr != nil || dErr != nil || !os.SameFile(cInfo, dInfo) {
-		t.Skip("filesystem distinguishes NFC and NFD names")
-	}
-
-	api, secondErr := runConcurrentCreates(t, nfcPath, nfdPath)
-	if secondErr == nil {
-		t.Fatal("concurrent push via NFD spelling must refuse")
-	}
-	if len(api.created) != 1 {
-		t.Fatalf("expected exactly 1 create across NFC/NFD aliases, got %v", api.created)
-	}
-
-	setDocID(t, nfcPath, nil)
-	refuseDuplicateCreate(t, nfdPath, api, "already tracked for experiments/42", "restore 'id: 42'")
-}
-
-func TestCheckWorkingCopyStillRefusesHardLink(t *testing.T) {
-	setIsolatedHome(t)
-	dir := t.TempDir()
-	origPath := filepath.Join(dir, "report.md")
-	linkPath := filepath.Join(dir, "alias.md")
-	if err := os.WriteFile(origPath, []byte("---\nid: 42\nentity: experiments\nprofile: test\n---\n\nbody\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Link(origPath, linkPath); err != nil {
-		t.Skipf("hard links unsupported: %v", err)
-	}
-	saved := map[string]any{"path": transclude.ResolveNonStrict(origPath)}
-	if err := sync.CheckWorkingCopy(saved, linkPath, "experiments", 42); err == nil {
-		t.Fatal("CheckWorkingCopy must refuse a distinct hard-link path")
-	}
-	upperPath := filepath.Join(dir, "REPORT.md")
-	if _, err := os.Lstat(upperPath); os.IsNotExist(err) {
-		if err := os.Link(origPath, upperPath); err == nil {
-			if err := sync.CheckWorkingCopy(saved, upperPath, "experiments", 42); err == nil {
-				t.Fatal("CheckWorkingCopy must refuse a case-differing hard link on case-sensitive filesystems")
-			}
-		}
-	}
-}
-
-func TestStatusUnconfiguredStillCatchesTrackedPath(t *testing.T) {
-	setIsolatedHome(t)
-	dir := t.TempDir()
-	docPath := filepath.Join(dir, "report.md")
-	if err := os.WriteFile(docPath, []byte("---\ntitle: Offline\n---\n\nbody\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	emptyCfg := &config.Data{Raw: map[string]any{}}
-	var out, errBuf bytes.Buffer
-	summary, err := sync.Status(context.Background(), docPath, nil, emptyCfg, "", &out, &errBuf)
-	if err != nil || summary != "not pushed yet" {
-		t.Fatalf("untracked doc status without profile = (%q, %v), want (not pushed yet, nil)", summary, err)
-	}
-
-	api := newWriteFakeAPI()
-	if _, _, err := push(docPath, api, testConfig(), sync.PushOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	setDocID(t, docPath, nil)
-	out.Reset()
-	errBuf.Reset()
-	if _, err := sync.Status(context.Background(), docPath, nil, emptyCfg, "", &out, &errBuf); err == nil || !strings.Contains(err.Error(), "already tracked for experiments/42") {
-		t.Fatalf("tracked doc status without profile must refuse, got %v", err)
 	}
 }

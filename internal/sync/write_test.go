@@ -47,7 +47,6 @@ type writeFakeAPI struct {
 	patchTransform func(payload map[string]any) map[string]any
 	onGet          func(entity string, eid int)
 	onUpload       func(entity string, eid int, name string)
-	onCreate       func()
 	failGetOnce    bool
 	failUploadOnce bool
 	failPatchOnce  bool
@@ -102,9 +101,6 @@ func (f *writeFakeAPI) Get(_ context.Context, entity string, eid int) (map[strin
 }
 
 func (f *writeFakeAPI) Create(_ context.Context, entity, title string) (map[string]any, error) {
-	if f.onCreate != nil {
-		f.onCreate()
-	}
 	f.calls = append(f.calls, "create")
 	f.created = append(f.created, [2]string{entity, title})
 	id := f.nextID

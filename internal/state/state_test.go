@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"runtime"
 	"testing"
-	"time"
 
 	"github.com/youthesame/elport/internal/state"
 )
@@ -142,7 +141,7 @@ func TestStatePreservesLarge64BitIntegerAndResets0600Perm(t *testing.T) {
 	}
 }
 
-func TestListEntriesVerifiesIdentityAndSkipsNonStateFiles(t *testing.T) {
+func TestListEntriesDecodesIdentityAndSkipsNonStateFiles(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -182,18 +181,13 @@ func TestListEntriesVerifiesIdentityAndSkipsNonStateFiles(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, state.Key(base, "items", "13")), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	unlock, err := state.LockPath("/w/a.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unlock()
 
 	entries, err := state.ListEntries()
 	if err != nil {
 		t.Fatalf("ListEntries: %v", err)
 	}
 	want := map[string]state.Entry{
-		state.Key(base, "experiments", "7"): {Path: "/w/a.md", BaseURL: base, Entity: "experiments", ID: 7, Verified: true},
+		state.Key(base, "experiments", "7"): {Path: "/w/a.md", BaseURL: base, Entity: "experiments", ID: 7},
 		state.Key(base, "items", "8"):       {Path: "/w/b.md"},
 		state.Key(base, "items", "9"):       {Path: "/w/c.md", BaseURL: base, Entity: "items", ID: 10},
 		state.Key(base, "items", "11"):      {},
@@ -226,36 +220,4 @@ func TestListEntriesVerifiesIdentityAndSkipsNonStateFiles(t *testing.T) {
 			t.Fatal("expected unreadable state file to fail ListEntries")
 		}
 	}
-}
-
-func TestLockPathSerializesSamePath(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-
-	unlock, err := state.LockPath("/w/a.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	other, err := state.LockPath("/w/b.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	other()
-	acquired := make(chan struct{})
-	go func() {
-		second, err := state.LockPath("/w/a.md")
-		if err == nil {
-			second()
-		}
-		close(acquired)
-	}()
-	select {
-	case <-acquired:
-		t.Fatal("second LockPath acquired while the first was held")
-	case <-time.After(50 * time.Millisecond):
-	}
-	unlock()
-	unlock()
-	<-acquired
 }

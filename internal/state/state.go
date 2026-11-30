@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 
 	"github.com/youthesame/elport/internal/fsx"
@@ -91,7 +90,6 @@ type Entry struct {
 	BaseURL   string
 	Entity    string
 	ID        int
-	Verified  bool
 }
 
 func isStateKey(name string) bool {
@@ -150,7 +148,6 @@ func ListEntries() ([]Entry, error) {
 		if len(fields.ID) > 0 && json.Unmarshal(fields.ID, &id) == nil && id > 0 {
 			e.ID = id
 		}
-		e.Verified = e.BaseURL != "" && e.Entity != "" && e.ID > 0 && Key(e.BaseURL, e.Entity, strconv.Itoa(e.ID)) == name
 		out = append(out, e)
 	}
 	return out, nil
