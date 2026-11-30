@@ -103,8 +103,22 @@ func (r *Remote) Patch(ctx context.Context, payload map[string]any) (map[string]
 	return r.API.Patch(ctx, r.Entity, r.ID, payload)
 }
 
-func MarkCreated(baseURL, entity string, eid int, bodySent bool) error {
-	return state.Save(baseURL, entity, strconv.Itoa(eid), map[string]any{
+func SaveState(baseURL, entity string, eid int, docPath string, data map[string]any) error {
+	out := make(map[string]any, len(data)+4)
+	for k, v := range data {
+		out[k] = v
+	}
+	out["base_url"] = strings.TrimRight(baseURL, "/")
+	out["entity"] = entity
+	out["id"] = eid
+	if docPath != "" {
+		out["path"] = transclude.ResolveNonStrict(docPath)
+	}
+	return state.Save(baseURL, entity, strconv.Itoa(eid), out)
+}
+
+func MarkCreated(baseURL, entity string, eid int, bodySent bool, docPath string) error {
+	return SaveState(baseURL, entity, eid, docPath, map[string]any{
 		"remote_base":    "",
 		"local_base":     "",
 		"meta_base":      map[string]any{},
@@ -376,6 +390,112 @@ func samePath(a, b string) bool {
 		return strings.EqualFold(ca, cb)
 	}
 	return ca == cb
+}
+
+func IsPendingCreate(saved map[string]any) bool {
+	return truthyField(saved, "pending_create")
+}
+
+func matchesRecordedPath(recorded, resolved string) bool {
+	resRecorded := transclude.ResolveNonStrict(recorded)
+	if samePath(recorded, resolved) || samePath(resRecorded, resolved) {
+		return true
+	}
+	foldRes := transclude.Fold(filepath.Clean(resolved))
+	if transclude.Fold(filepath.Clean(recorded)) != foldRes && transclude.Fold(filepath.Clean(resRecorded)) != foldRes {
+		return false
+	}
+	if rInfo, err := os.Stat(recorded); err == nil {
+		if dInfo, err := os.Stat(resolved); err == nil && os.SameFile(rInfo, dInfo) {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalBaseURL(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return "", false
+	}
+	host, ok := canonicalHost(u.Hostname())
+	if !ok {
+		return "", false
+	}
+	port := 443
+	if scheme == "http" {
+		port = 80
+	}
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n <= 0 || n > 65535 {
+			return "", false
+		}
+		port = n
+	}
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	return fmt.Sprintf("%s://%s:%d%s", scheme, host, port, path), true
+}
+
+func sameBaseURL(a, b string) bool {
+	ca, oka := canonicalBaseURL(a)
+	cb, okb := canonicalBaseURL(b)
+	if oka && okb {
+		return ca == cb
+	}
+	return strings.TrimRight(a, "/") == strings.TrimRight(b, "/")
+}
+
+func CheckTrackedPath(baseURL, docPath, docEntity string) error {
+	entries, err := state.ListEntries()
+	if err != nil {
+		return err
+	}
+	resolved := transclude.ResolveNonStrict(docPath)
+	normBase := strings.TrimRight(baseURL, "/")
+	var matches []state.Entry
+	for _, e := range entries {
+		if e.Path == "" || !matchesRecordedPath(e.Path, resolved) {
+			continue
+		}
+		if normBase != "" && e.Verified && !sameBaseURL(e.BaseURL, normBase) {
+			continue
+		}
+		matches = append(matches, e)
+	}
+	name := filepath.Base(docPath)
+	switch len(matches) {
+	case 0:
+		return nil
+	case 1:
+		m := matches[0]
+		if !m.Verified {
+			return fmt.Errorf("%s has no id in front matter, but this path is already tracked by an existing entity (was id overwritten by an editor?); verify the target entity and restore 'id:' in front matter, or delete its base to start over: %s", name, m.StatePath)
+		}
+		restore := fmt.Sprintf("id: %d", m.ID)
+		if m.Entity != docEntity {
+			restore += ", entity: " + m.Entity
+		}
+		urlHint := ""
+		if normBase != "" && strings.TrimRight(m.BaseURL, "/") != normBase {
+			urlHint = fmt.Sprintf(" with base_url %s", strings.TrimRight(m.BaseURL, "/"))
+		}
+		return fmt.Errorf("%s has no id in front matter, but this path is already tracked for %s/%d (was id overwritten by an editor?); restore '%s' in front matter%s, or delete its base to start over: %s", name, m.Entity, m.ID, restore, urlHint, m.StatePath)
+	}
+	labels := make([]string, len(matches))
+	paths := make([]string, len(matches))
+	for i, m := range matches {
+		labels[i] = "unknown entity"
+		if m.Verified {
+			labels[i] = fmt.Sprintf("%s/%d", m.Entity, m.ID)
+		}
+		paths[i] = m.StatePath
+	}
+	return fmt.Errorf("%s has no id in front matter, but this path is already tracked by %d entities (%s); verify the target entity and restore 'id:' in front matter, or delete their bases to start over: %s", name, len(matches), strings.Join(labels, ", "), strings.Join(paths, ", "))
 }
 
 func CheckWorkingCopy(saved map[string]any, docPath, entity string, eid int) error {

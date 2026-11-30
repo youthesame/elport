@@ -9,12 +9,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	gosync "sync"
 	"testing"
 
 	"github.com/youthesame/elport/internal/cli"
 	"github.com/youthesame/elport/internal/client"
 	"github.com/youthesame/elport/internal/frontmatter"
 	"github.com/youthesame/elport/internal/state"
+	"github.com/youthesame/elport/internal/sync"
 )
 
 func TestDirectoryNameMatchesPython(t *testing.T) {
@@ -211,6 +213,43 @@ func TestCLINewCloneAllAndPushPullMergeFlow(t *testing.T) {
 	if _, err := os.Stat(cancelledDoc); !os.IsNotExist(err) {
 		t.Fatalf("cancelled clone stub was not cleaned up")
 	}
+
+	htmlDoc := filepath.Join(t.TempDir(), "interrupted.md")
+	if err := os.WriteFile(htmlDoc, []byte("---\ntitle: Interrupted\nformat: html\n---\n\nbody\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	failNextGet = true
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.RunWithEnv(context.Background(), []string{"push", htmlDoc}, nil, &out, &errBuf, env); code != cli.ExitError {
+		t.Fatalf("expected interrupted html push to fail, code=%d stderr=%q", code, errBuf.String())
+	}
+	raw, err = os.ReadFile(htmlDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, _, err = frontmatter.Parse(string(raw))
+	if err != nil || !meta.Has("id") {
+		t.Fatalf("interrupted html push must write id, got %q (err=%v)", raw, err)
+	}
+	interruptedID := meta.Values["id"].(int)
+	out.Reset()
+	errBuf.Reset()
+	code = cli.RunWithEnv(context.Background(), []string{"clone", strconvItoa(interruptedID), "-o", filepath.Join(t.TempDir(), "again.md")}, nil, &out, &errBuf, env)
+	if code != cli.ExitError || !strings.Contains(errBuf.String(), "unfinished working copy") || !strings.Contains(errBuf.String(), "retry 'elport push' there") {
+		t.Fatalf("expected unfinished working copy refusal, code=%d stderr=%q", code, errBuf.String())
+	}
+
+	mdPendingDoc := filepath.Join(t.TempDir(), "pending-md.md")
+	if err := sync.MarkCreated(srv.URL, "experiments", 55, true, mdPendingDoc); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = cli.RunWithEnv(context.Background(), []string{"clone", "55", "-o", filepath.Join(t.TempDir(), "again-md.md")}, nil, &out, &errBuf, env)
+	if code != cli.ExitError || !strings.Contains(errBuf.String(), "unfinished working copy") || !strings.Contains(errBuf.String(), "retry 'elport push' there") {
+		t.Fatalf("expected pending_create markdown clone refusal, code=%d stderr=%q", code, errBuf.String())
+	}
 }
 
 func strconvItoa(n int) string {
@@ -262,5 +301,83 @@ func TestCloneAllDoesNotDeleteConcurrentProcessDirectory(t *testing.T) {
 	got, err := os.ReadFile(otherDoc)
 	if err != nil || string(got) != "precious concurrent work" {
 		t.Fatalf("concurrent process file was deleted or modified: content=%q err=%v", got, err)
+	}
+}
+
+func TestNewSerializesConcurrentPushForce(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	inCreate := make(chan struct{})
+	release := make(chan struct{})
+	var mu gosync.Mutex
+	var posts int
+	var releaseOnce gosync.Once
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/users/me":
+			_ = json.NewEncoder(w).Encode(map[string]any{"userid": 1, "team": 7})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/experiments":
+			mu.Lock()
+			posts++
+			n := posts
+			mu.Unlock()
+			if n == 1 {
+				close(inCreate)
+				<-release
+			} else {
+				releaseOnce.Do(func() { close(release) })
+			}
+			w.Header().Set("Location", "/api/v2/experiments/60")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 60})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/experiments/60":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 60, "title": "Race", "body": "", "content_type": 2})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	restore := state.OnLockContendForTest(func() {
+		releaseOnce.Do(func() { close(release) })
+	})
+	defer restore()
+
+	t.Setenv("ELABFTW_BASE_URL", srv.URL)
+	t.Setenv("ELABFTW_API_KEY", "1-test-key")
+	work := t.TempDir()
+	outPath := filepath.Join(work, "report.md")
+	env := cli.Env{
+		WorkDir:    work,
+		ClientOpts: []client.Option{client.WithRootCAs(srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs)},
+	}
+
+	newDone := make(chan int, 1)
+	go func() {
+		var o, e bytes.Buffer
+		newDone <- cli.RunWithEnv(context.Background(), []string{"new", "Race", "-o", outPath}, nil, &o, &e, env)
+	}()
+	select {
+	case <-inCreate:
+	case code := <-newDone:
+		t.Fatalf("new finished before POST: code=%d", code)
+	}
+
+	var pushOut, pushErr bytes.Buffer
+	pushCode := cli.RunWithEnv(context.Background(), []string{"push", "--force", outPath}, nil, &pushOut, &pushErr, env)
+	if newCode := <-newDone; newCode != cli.ExitOK {
+		t.Fatalf("new failed: code=%d", newCode)
+	}
+	if pushCode != cli.ExitError || !strings.Contains(pushErr.String(), "local document changed before creation") {
+		t.Fatalf("concurrent push --force must refuse: code=%d stderr=%q", pushCode, pushErr.String())
+	}
+	mu.Lock()
+	gotPosts := posts
+	mu.Unlock()
+	if gotPosts != 1 {
+		t.Fatalf("expected 1 POST, got %d", gotPosts)
 	}
 }

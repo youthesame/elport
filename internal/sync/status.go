@@ -51,6 +51,14 @@ func Status(ctx context.Context, docPath string, api API, cfg *config.Data, prof
 		if err := CheckWorkingCopy(saved, docPath, doc.Entity, doc.ID); err != nil {
 			return "", err
 		}
+	} else {
+		baseURL := ""
+		if _, resolvedBase, _, berr := config.BaseTarget(cfg, profile, metaProfile(doc.Meta)); berr == nil {
+			baseURL = resolvedBase
+		}
+		if err := CheckTrackedPath(baseURL, docPath, doc.Entity); err != nil {
+			return "", err
+		}
 	}
 
 	ignore := ignoreLayers(cfg)

@@ -2,6 +2,7 @@ package sync
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -309,7 +310,11 @@ func isTeamAdminFor(identity map[string]any, teamVal any) bool {
 }
 
 func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts PushOptions, stdout, stderr io.Writer) (string, error) {
-	doc, err := ReadDocument(docPath, cfg)
+	initialRaw, err := os.ReadFile(docPath)
+	if err != nil {
+		return "", err
+	}
+	doc, err := parseDocumentBytes(docPath, initialRaw, cfg)
 	if err != nil {
 		return "", err
 	}
@@ -384,6 +389,8 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 		if err := CheckWorkingCopy(saved, docPath, doc.Entity, doc.ID); err != nil {
 			return "", err
 		}
+	} else if err := CheckTrackedPath(baseURL, docPath, doc.Entity); err != nil {
+		return "", err
 	}
 
 	identity, err := api.Me(ctx)
@@ -708,6 +715,21 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 	pendingCreate := saved != nil && truthyField(saved, "pending_create")
 	eid := doc.ID
 	if !doc.HasID {
+		unlockPath, err := state.LockPath(transclude.ResolveNonStrict(docPath))
+		if err != nil {
+			return "", err
+		}
+		defer unlockPath()
+		currentRaw, err := os.ReadFile(docPath)
+		if err != nil {
+			return "", err
+		}
+		if !bytes.Equal(currentRaw, initialRaw) {
+			return "", errors.New("local document changed before creation; re-run 'elport push'")
+		}
+		if err := CheckTrackedPath(baseURL, docPath, doc.Entity); err != nil {
+			return "", err
+		}
 		title := strField(meta.Values, "title")
 		if title == "" {
 			title = PathStem(filepath.Base(docPath))
@@ -729,8 +751,18 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 		meta.Set("entity", doc.Entity)
 		meta.Set("profile", resolvedProfile)
 		if err := AtomicWriteDoc(docPath, frontmatter.Render(meta, string(doc.Body))); err != nil {
-			return "", err
+			return "", fmt.Errorf("created %s/%d, but failed to write %s: %w", doc.Entity, eid, filepath.Base(docPath), err)
 		}
+		if targetCT == 1 {
+			err = SaveState(baseURL, doc.Entity, eid, docPath, nil)
+		} else {
+			err = MarkCreated(baseURL, doc.Entity, eid, false, docPath)
+			pendingCreate = true
+		}
+		if err != nil {
+			return "", fmt.Errorf("created %s/%d, but failed to save local state: %w", doc.Entity, eid, err)
+		}
+		unlockPath()
 		remote = &Remote{API: api, Entity: doc.Entity, ID: eid, BaseURL: baseURL}
 		if targetCT == 1 {
 			createdDoc, gerr := remote.Get(ctx)
@@ -746,11 +778,6 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 			if strings.TrimSpace(string(remoteBody)) != "" {
 				return "", fmt.Errorf("%s/%d was modified immediately after creation; inspect with 'elport diff'", doc.Entity, eid)
 			}
-		} else {
-			if err := MarkCreated(baseURL, doc.Entity, eid, false); err != nil {
-				return "", err
-			}
-			pendingCreate = true
 		}
 	} else {
 		remote = &Remote{API: api, Entity: doc.Entity, ID: eid, BaseURL: baseURL}
@@ -920,7 +947,7 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 			if len(rememberedPre) > 0 {
 				provisional["remote_paths"] = rememberedPre
 			}
-			if err := state.Save(baseURL, doc.Entity, strconv.Itoa(eid), provisional); err != nil {
+			if err := SaveState(baseURL, doc.Entity, eid, docPath, provisional); err != nil {
 				return "", err
 			}
 		}
@@ -938,7 +965,7 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 		if rememberedPre := rememberRemotePathsForSources(saved, remoteSources...); len(rememberedPre) > 0 {
 			provisional["remote_paths"] = rememberedPre
 		}
-		if err := state.Save(baseURL, doc.Entity, strconv.Itoa(eid), provisional); err != nil {
+		if err := SaveState(baseURL, doc.Entity, eid, docPath, provisional); err != nil {
 			return "", err
 		}
 	}
@@ -969,7 +996,6 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 		"local_base":   string(doc.Body),
 		"meta_base":    metaBase,
 		"content_type": targetCT,
-		"path":         transclude.ResolveNonStrict(docPath),
 	}
 	if len(docLinks) > 0 {
 		record["doc_links"] = docLinks
@@ -984,7 +1010,7 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 	if len(remembered) > 0 {
 		record["remote_paths"] = remembered
 	}
-	if err := state.Save(baseURL, doc.Entity, strconv.Itoa(eid), record); err != nil {
+	if err := SaveState(baseURL, doc.Entity, eid, docPath, record); err != nil {
 		return "", err
 	}
 	if targetCT == 1 && !isRegHTML && stderr != nil {
@@ -1038,7 +1064,7 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 			updated[k] = v
 		}
 		updated["links"] = allLinks
-		if err := state.Save(baseURL, doc.Entity, strconv.Itoa(eid), updated); err != nil {
+		if err := SaveState(baseURL, doc.Entity, eid, docPath, updated); err != nil {
 			return "", err
 		}
 	}
@@ -1055,6 +1081,9 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 		modeLabel = "html"
 	}
 	_, _ = fmt.Fprintf(stdout, "pushed %s/%d: %s\n", doc.Entity, eid, title)
+	if !doc.HasID {
+		_, _ = fmt.Fprintf(stdout, "  created (id: %d written to %s)\n", eid, filepath.Base(docPath))
+	}
 	if confirmHex != "" {
 		curLabel := "markdown"
 		if curCT == 1 {
@@ -1090,6 +1119,9 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 		_, _ = fmt.Fprintf(stdout, "  → %s\n", shareURL)
 	}
 	var details []string
+	if !doc.HasID {
+		details = append(details, "created")
+	}
 	if bodyChanged {
 		details = append(details, "body updated")
 	} else {

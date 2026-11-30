@@ -183,7 +183,7 @@ func raiseConflict(
 	if len(remembered) > 0 {
 		updated["remote_paths"] = remembered
 	}
-	if err := state.Save(remote.BaseURL, remote.Entity, strconv.Itoa(remote.ID), updated); err != nil {
+	if err := SaveState(remote.BaseURL, remote.Entity, remote.ID, "", updated); err != nil {
 		return err
 	}
 	return errors.New(message)
@@ -219,7 +219,7 @@ func promotePendingRemote(baseURL, entity string, eid int, hasID bool, remoteSou
 	if len(remembered) > 0 {
 		updated["remote_paths"] = remembered
 	}
-	return state.Save(baseURL, entity, strconv.Itoa(eid), updated)
+	return SaveState(baseURL, entity, eid, "", updated)
 }
 
 func gitPath() string {

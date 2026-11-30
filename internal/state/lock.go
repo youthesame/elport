@@ -1,9 +1,14 @@
 package state
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"sync"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 var (
@@ -36,12 +41,21 @@ func memLockFor(key string) *sync.Mutex {
 }
 
 func Lock(base, entity, eid string) (func(), error) {
+	return lockFile(Key(base, entity, eid) + ".lock")
+}
+
+func LockPath(resolvedPath string) (func(), error) {
+	clean := cases.Fold().String(norm.NFC.String(filepath.Clean(resolvedPath)))
+	sum := sha256.Sum256([]byte(clean))
+	return lockFile("path-" + hex.EncodeToString(sum[:]) + ".lock")
+}
+
+func lockFile(name string) (func(), error) {
 	dir, err := Dir(true)
 	if err != nil {
 		return nil, err
 	}
-	key := Key(base, entity, eid)
-	lockPath := filepath.Join(dir, key+".lock")
+	lockPath := filepath.Join(dir, name)
 	mu := memLockFor(lockPath)
 	if !mu.TryLock() {
 		memLocksMu.Lock()
