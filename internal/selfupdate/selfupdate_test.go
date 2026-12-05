@@ -573,8 +573,8 @@ func TestReplaceExecutablePOSIX(t *testing.T) {
 }
 
 func TestReplaceExecutableWindowsFlow(t *testing.T) {
-	dir := t.TempDir()
-	exe := writeExe(t, dir, "elport.exe")
+	exe := writeExe(t, t.TempDir(), "elport.exe")
+	dir := filepath.Dir(exe)
 	old := filepath.Join(dir, ".elport.exe.old")
 	if err := os.WriteFile(old, []byte("stale"), 0o644); err != nil {
 		t.Fatal(err)
