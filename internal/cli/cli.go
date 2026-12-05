@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/youthesame/elport/internal/help"
+	"github.com/youthesame/elport/internal/selfupdate"
 )
 
 var Version = ""
@@ -65,6 +66,8 @@ type Command struct {
 	Attachment    string
 	Rev           int
 	HasRev        bool
+	Check         bool
+	TargetVersion string
 }
 
 type usageError struct {
@@ -151,12 +154,14 @@ func rootHelp() string {
 		"  whoami      show the authenticated user and active team\n" +
 		"  login       store base_url and api_key for a profile\n" +
 		"  logout      remove the stored api_key for a profile\n" +
-		"  profile     list profiles or select the default with 'use'\n\n" +
+		"  profile     list profiles or select the default with 'use'\n" +
+		"  self-update replace this binary with a GitHub release (--check only reports)\n\n" +
 		"side effects:\n" +
 		"  read-only       list, view (without -o), activity, comments, revisions,\n" +
-		"                  status, diff, whoami, profile list, push -n\n" +
+		"                  status, diff, whoami, profile list, push -n,\n" +
+		"                  self-update --check\n" +
 		"  local writes    pull, fetch, clone, merge, view -o DIR, login, logout,\n" +
-		"                  profile use\n" +
+		"                  profile use, self-update\n" +
 		"  remote writes   push (without -n; also writes locally),\n" +
 		"                  new (also writes locally), comment\n\n" +
 		"defaults & auth:\n" +
@@ -189,6 +194,8 @@ func subcommandUsage(name string) string {
 		return fmt.Sprintf("usage: elport %s [profile]", name)
 	case "profile":
 		return "usage: elport profile [list|use] [name]"
+	case "self-update":
+		return "usage: elport self-update [--check] [--version vX.Y.Z] [-y]"
 	default:
 		return fmt.Sprintf("usage: elport %s [options]", name)
 	}
@@ -312,6 +319,10 @@ func Parse(args []string, stdout io.Writer) (*Command, int, error) {
 		fs.BoolVar(&cmd.JSON, "json", false, "emit the raw API response as JSON")
 	case "whoami":
 		fs.StringVar(&cmd.Profile, "profile", "", "config profile to use")
+	case "self-update":
+		fs.BoolVar(&cmd.Check, "check", false, "report the current and target versions without replacing anything")
+		fs.StringVar(&cmd.TargetVersion, "version", "", "install this release tag instead of the latest (allows downgrades)")
+		fs.BoolVarP(&cmd.Yes, "yes", "y", false, "replace the binary without a confirmation prompt")
 	case "login", "logout", "profile":
 	default:
 		return nil, ExitUsage, usageError{msg: fmt.Sprintf("unknown command %q (run `elport --help` for usage)", name)}
@@ -382,6 +393,15 @@ func Parse(args []string, stdout io.Writer) (*Command, int, error) {
 		}
 		if fs.Changed("limit") && fs.Changed("all") {
 			return nil, ExitUsage, usageError{msg: "--all and --limit cannot be used together"}
+		}
+	case "self-update":
+		if len(pos) != 0 {
+			return nil, ExitUsage, usageError{msg: "self-update does not accept positional arguments"}
+		}
+		if fs.Changed("version") {
+			if _, err := selfupdate.ParseTag(cmd.TargetVersion); err != nil {
+				return nil, ExitUsage, usageError{msg: "--version: " + err.Error()}
+			}
 		}
 	case "activity", "whoami":
 		if len(pos) != 0 {
