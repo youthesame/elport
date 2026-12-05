@@ -64,6 +64,12 @@ Existing `~/.config/elport/config.toml` and `~/.config/elport/state/` work as-is
 
 </details>
 
+### Update
+
+```sh
+elport self-update
+```
+
 ## Quick start
 
 ### Read and search
