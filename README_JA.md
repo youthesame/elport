@@ -64,6 +64,12 @@ go install github.com/youthesame/elport/cmd/elport@latest
 
 </details>
 
+### アップデート
+
+```sh
+elport self-update
+```
+
 ## クイックスタート
 
 ### 読む・探す
