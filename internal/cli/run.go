@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -27,6 +29,7 @@ import (
 	"github.com/youthesame/elport/internal/frontmatter"
 	"github.com/youthesame/elport/internal/help"
 	"github.com/youthesame/elport/internal/plan"
+	"github.com/youthesame/elport/internal/selfupdate"
 	"github.com/youthesame/elport/internal/sync"
 	"github.com/youthesame/elport/internal/transclude"
 )
@@ -38,6 +41,7 @@ type Env struct {
 	IsTTY      *bool
 	TermWidth  int
 	Now        func() time.Time
+	SelfUpdate func(*selfupdate.Options)
 }
 
 func (e Env) workDir() (string, error) {
@@ -1260,6 +1264,8 @@ func RunWithEnv(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		runErr = runNew(ctx, cmd, stdout, stderr, env)
 	case "clone":
 		return runClone(ctx, cmd, stdout, stderr, env)
+	case "self-update":
+		runErr = runSelfUpdate(ctx, cmd, stdin, stdout, env)
 	default:
 		runErr = fmt.Errorf("%s: not yet implemented in Go build", cmd.Name)
 	}
@@ -1269,6 +1275,54 @@ func RunWithEnv(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return ExitError
 	}
 	return ExitOK
+}
+
+func hasVCSRevision(info *debug.BuildInfo) bool {
+	for _, s := range info.Settings {
+		if s.Key == "vcs.revision" && s.Value != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func runSelfUpdate(ctx context.Context, cmd *Command, stdin io.Reader, stdout io.Writer, env Env) error {
+	fetcher, err := client.NewReleaseClient(client.DefaultReleaseURL)
+	if err != nil {
+		return err
+	}
+	exe, _ := os.Executable()
+	moduleVersion := ""
+	if info, ok := debug.ReadBuildInfo(); ok && !hasVCSRevision(info) {
+		moduleVersion = info.Main.Version
+	}
+	opts := selfupdate.Options{
+		Fetcher:       fetcher,
+		Check:         cmd.Check,
+		Version:       cmd.TargetVersion,
+		AssumeYes:     cmd.Yes,
+		Stamped:       Version,
+		ModuleVersion: moduleVersion,
+		Executable:    exe,
+		GOOS:          runtime.GOOS,
+		GOARCH:        runtime.GOARCH,
+	}
+	if stdin != nil && env.canPrompt(stdin, stdout) {
+		reader := bufio.NewReader(stdin)
+		opts.Confirm = func(ctx context.Context, question string) (bool, error) {
+			_, _ = fmt.Fprintf(stdout, "%s [y/N] ", question)
+			line, err := readLineCtx(ctx, reader)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return false, err
+			}
+			answer := strings.ToLower(strings.TrimSpace(line))
+			return answer == "y" || answer == "yes", nil
+		}
+	}
+	if env.SelfUpdate != nil {
+		env.SelfUpdate(&opts)
+	}
+	return selfupdate.Run(ctx, opts, stdout)
 }
 
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {

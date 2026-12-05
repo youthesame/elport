@@ -148,27 +148,7 @@ func canonicalHTTPSOrigin(u *url.URL) (string, bool) {
 	return "https://" + net.JoinHostPort(host, port), true
 }
 
-func New(baseURL string, apiKey config.APIKey, verifySSL bool, opts ...Option) (*Client, error) {
-	if err := config.RequireHTTPS(baseURL); err != nil {
-		return nil, err
-	}
-	parsed, err := url.Parse(baseURL)
-	if err != nil {
-		return nil, err
-	}
-	origin, ok := canonicalHTTPSOrigin(parsed)
-	if !ok {
-		return nil, fmt.Errorf("base_url must start with https://: %s", baseURL)
-	}
-
-	cfg := options{
-		dialTimeout: DefaultDialTimeout,
-		idleTimeout: DefaultIdleTimeout,
-	}
-	for _, opt := range opts {
-		opt(&cfg)
-	}
-
+func newTransport(cfg options, verifySSL bool) (*http.Transport, error) {
 	dialer := &net.Dialer{
 		Timeout:   cfg.dialTimeout,
 		KeepAlive: 30 * time.Second,
@@ -214,6 +194,33 @@ func New(baseURL string, apiKey config.APIKey, verifySSL bool, opts ...Option) (
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          10,
 		IdleConnTimeout:       90 * time.Second,
+	}
+	return transport, nil
+}
+
+func New(baseURL string, apiKey config.APIKey, verifySSL bool, opts ...Option) (*Client, error) {
+	if err := config.RequireHTTPS(baseURL); err != nil {
+		return nil, err
+	}
+	parsed, err := url.Parse(baseURL)
+	if err != nil {
+		return nil, err
+	}
+	origin, ok := canonicalHTTPSOrigin(parsed)
+	if !ok {
+		return nil, fmt.Errorf("base_url must start with https://: %s", baseURL)
+	}
+
+	cfg := options{
+		dialTimeout: DefaultDialTimeout,
+		idleTimeout: DefaultIdleTimeout,
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	transport, err := newTransport(cfg, verifySSL)
+	if err != nil {
+		return nil, err
 	}
 
 	hc := &http.Client{

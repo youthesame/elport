@@ -7,7 +7,7 @@ Read and search your lab's entities from the terminal, or write documents locall
 
 - **Read and search**: browse and search entities, read bodies, revisions, comments, and attachments, or save local copies.
 - **Write and sync**: one local Markdown document maps to one eLabFTW entity; `push` uploads referenced files and checks for conflicts first.
-- **Safe by default**: never deletes anything, offers a local read-only mode, and sends no telemetry.
+- **Safe by default**: never deletes remote entities or attachments, offers a local read-only mode, and sends no telemetry.
 
 ## Install
 
@@ -168,12 +168,13 @@ Document commands default to `report.md`, and sync commands also accept a direct
 | `logout [<profile>]` | Remove the stored `api_key` and keep `base_url`. |
 | `profile [use <name>]` | List profiles or switch the default. |
 | `whoami` | Show auth details, server version, and read-only state. |
+| `self-update` | Replace this binary with the latest GitHub release after verifying its SHA-256 (`--check` only reports; `--version vX.Y.Z` picks a release; Homebrew, Nix, and `go install` builds are pointed to their package manager). |
 
 **Shared options**: `-n`/`--dry-run` previews a push; `-f`/`--force` overwrites remote changes; `-y`/`--yes` skips confirmation prompts; `--profile <name>` and `--entity {experiments,items}` choose the target.
 
 ## Security, auth, and config
 
-**No credentials in the project. No telemetry.** The elport CLI sends eLabFTW requests only to the HTTPS origin of your configured `base_url` and refuses cross-origin redirects. The CLI sends no telemetry, collects no usage analytics, and performs no update checks.
+**No credentials in the project. No telemetry.** The elport CLI sends eLabFTW requests only to the HTTPS origin of your configured `base_url` and refuses cross-origin redirects. The CLI sends no telemetry, collects no usage analytics, and performs no automatic update checks; it contacts GitHub Releases only when you explicitly run `elport self-update`.
 
 - **Credentials**: API keys live in the OS keyring and non-secret settings in `~/.config/elport/config.toml` (mode `600`). Order of precedence: `ELABFTW_BASE_URL` + `ELABFTW_API_KEY` env vars, OS keyring, then plaintext config fallback when no keyring exists.
 - **Profiles**: layered from `~/.config/elport/config.toml` to `<project>/.elport.toml` to `<dir>/.elport.toml`, or pinned with `profile:` in front matter.

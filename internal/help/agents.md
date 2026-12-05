@@ -29,6 +29,8 @@ An action the user explicitly asked for needs no second confirmation; confirm be
   others read; elport cannot delete either.
 - `--force` / `--confirm-remote`: overwrites a remote change (for HTML publish, `--confirm-remote <hash>` confirms the exact remote body reviewed by the user via `elport diff` or `elport view`; never copy a hash from a refusal message to auto-retry without user confirmation). On `remote changed`, follow push's message or show `elport diff` first.
 - `--yes`: skips confirmations for access beyond the team and uploads over 25 MiB; show `elport push -n` first.
+- `elport self-update`: replaces the elport binary itself (`--yes` skips its prompt); run `elport self-update --check`
+  and get the user's go-ahead first.
 - `attachments:` / `read:` / `write:`: push warns on remote-linked paths because someone else wrote them; list a
   path under `attachments:` or change visibility only when the user wants that.
 
