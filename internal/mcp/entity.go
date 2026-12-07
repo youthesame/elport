@@ -135,7 +135,7 @@ func (s *server) viewEntity(ctx context.Context, sess *session, in viewInput) (*
 	res := text(renderEntity(r, notes))
 	for _, img := range images {
 		res.Content = append(res.Content,
-			&sdk.TextContent{Text: fmt.Sprintf("Attachment #%d: %s", img.upload.ID, transclude.UploadName(img.upload))},
+			&sdk.TextContent{Text: fmt.Sprintf("Attachment upload_id %d: %s", img.upload.ID, transclude.UploadName(img.upload))},
 			&sdk.ImageContent{Data: img.data, MIMEType: img.mime})
 	}
 	return res, nil
@@ -177,12 +177,12 @@ func inlineImages(ctx context.Context, remote *elsync.Remote, used []transclude.
 		res := results[i]
 		switch {
 		case res.err != nil:
-			notes[u.ID] = fmt.Sprintf("not inlined: %v; use get_attachment", res.err)
+			notes[u.ID] = fmt.Sprintf("not inlined: %v", res.err)
 		case total+len(res.data) > imageBudget:
 			notes[u.ID] = "not inlined: exceeds the 700 KiB image budget; use get_attachment"
 		default:
 			total += len(res.data)
-			notes[u.ID] = "inlined below as an image"
+			notes[u.ID] = "inlined"
 			images = append(images, inlineImage{upload: u, data: res.data, mime: res.mime})
 		}
 	}
@@ -254,7 +254,7 @@ func renderEntity(r *elsync.ReadableEntity, notes map[int]string) string {
 	}
 	b.WriteString("\n## Attachments\n\n")
 	if len(r.Attachments) == 0 {
-		b.WriteString("None.\n")
+		b.WriteString("No visible Attachments.\n")
 	}
 	for _, u := range r.Attachments {
 		status := "not referenced in the body"
@@ -307,15 +307,15 @@ func (s *server) getAttachment(ctx context.Context, sess *session, in attachment
 	if match == nil {
 		avail := make([]string, 0, len(attachments))
 		for _, u := range attachments {
-			avail = append(avail, fmt.Sprintf("#%d %s", u.ID, transclude.UploadName(u)))
+			avail = append(avail, fmt.Sprintf("upload_id %d %s", u.ID, transclude.UploadName(u)))
 		}
 		if len(avail) == 0 {
-			return nil, fmt.Errorf("%s/%d has no Attachments", entity, eid)
+			return nil, fmt.Errorf("%s/%d has no visible Attachments", entity, eid)
 		}
 		return nil, fmt.Errorf("no matching Attachment on %s/%d; available: %s", entity, eid, strings.Join(avail, ", "))
 	}
 	u := *match
-	label := fmt.Sprintf("Attachment #%d: %s", u.ID, transclude.UploadName(u))
+	label := fmt.Sprintf("Attachment upload_id %d: %s", u.ID, transclude.UploadName(u))
 	size := uploadSize(u)
 	fallback := func(reason string) *sdk.CallToolResult {
 		return text(label + "\n\n" + reason + "\n\n" + s.saveInstructions(sess, entity, eid, u.ID))

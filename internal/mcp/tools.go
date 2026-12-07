@@ -20,20 +20,17 @@ const (
 	maxListLimit     = 100
 )
 
-const listDescription = "List eLabFTW Entities (experiments or items), newest first by default. " +
-	"scope: self = your own Entities (default, like `elport list`), team = everyone in your active team, all = everything you can read. " +
-	"query uses the eLabFTW search syntax, for example author:\"Name\" or category:\"Title\"; tags must all match. " +
-	"Returns one line per Entity with its Entity URL; pass that Entity URL to view_entity, get_attachment, or revisions."
+const listDescription = "Search or browse one Entity type. Returns one summary line per Entity with its Entity URL."
 
-const viewDescription = "Read one eLabFTW Entity: metadata, Entity URL, readable body (Markdown or cleaned HTML), steps, linked Entities, comments, " +
-	"and an Attachment manifest with upload_id values. Images referenced in the body are inlined (up to 6 images, 700 KiB in total); " +
-	"use get_attachment for any other Attachment."
+const viewDescription = "Read one Entity in a single call: metadata, Entity URL, body (Markdown or cleaned HTML), steps, related Entities, comments, " +
+	"and Attachment manifest (with upload_id). Supported body-referenced images are inlined automatically (up to 6, 700 KiB total); " +
+	"do not call get_attachment for images already marked inlined."
 
-const attachmentDescription = "Get one Attachment of an Entity by upload_id (from view_entity) or by name. " +
-	"Images up to 700 KiB come back as images and UTF-8 text up to 2 MiB as text (long text is truncated at 128 KiB). " +
-	"Other Attachments come back as an elport command to save them locally."
+const attachmentDescription = "Fetch one Attachment by upload_id (preferred) or name, such as CSV/TSV/JSON/text data or an image not already inlined by view_entity. " +
+	"Returns PNG/JPEG/GIF/WebP up to 700 KiB, or UTF-8 text up to 2 MiB (truncated at 128 KiB); " +
+	"binary or larger Attachments return direct local fetch instructions and the Entity URL."
 
-const revisionsDescription = "List the body revisions of an Entity (revision_id, created_at, author), or return one stored revision body verbatim when revision_id is given."
+const revisionsDescription = "List saved body revisions of an Entity, or pass revision_id to read one stored historical body verbatim. eLabFTW does not create a revision on every save."
 
 type listInput struct {
 	Entity string   `json:"entity"`
@@ -50,14 +47,14 @@ func listSchema() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"entity": map[string]any{"type": "string", "enum": []string{"experiments", "items"}, "description": "Entity type (default: experiments)."},
-			"scope":  map[string]any{"type": "string", "enum": []string{"self", "team", "all"}, "description": "self (default) = your own Entities; team = your active team; all = everything you can read."},
-			"query":  map[string]any{"type": "string", "description": "Search text in eLabFTW search syntax."},
+			"entity": map[string]any{"type": "string", "enum": []string{"experiments", "items"}, "description": "experiments (default) for lab notebook runs, or items for lab resources/inventory (plasmids, reagents, samples, equipment, protocols)."},
+			"scope":  map[string]any{"type": "string", "enum": []string{"self", "team", "all"}, "description": "team (default) = readable Entities in the active team; self = only the API key owner's; all = every Entity the account can read."},
+			"query":  map[string]any{"type": "string", "description": "Free text or eLabFTW search syntax (author:\"Name\", category:\"Title\", status:\"Title\"). Never use tag: here (HTTP 400); use tags instead."},
 			"tags":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Only Entities carrying every one of these tags."},
-			"order":  map[string]any{"type": "string", "enum": browse.Orders, "description": "Sort field (default: date)."},
+			"order":  map[string]any{"type": "string", "enum": browse.Orders, "description": "Sort field (server default: id; date = editable Entity date, lastchange = Entity modification time, comment = latest comment posting time)."},
 			"sort":   map[string]any{"type": "string", "enum": []string{"asc", "desc"}, "description": "Sort direction (default: desc)."},
-			"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": maxListLimit, "description": "Maximum rows (default 25, at most 100)."},
-			"offset": map[string]any{"type": "integer", "minimum": 0, "description": "Rows to skip, for paging."},
+			"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": maxListLimit, "description": "Maximum rows per call (default 25, at most 100)."},
+			"offset": map[string]any{"type": "integer", "minimum": 0, "description": "Rows to skip, for paging (default 0)."},
 		},
 		"additionalProperties": false,
 	}
@@ -120,7 +117,7 @@ func (s *server) listEntities(ctx context.Context, sess *session, in listInput) 
 	}
 	scope := in.Scope
 	if scope == "" {
-		scope = "self"
+		scope = "team"
 	}
 	scopeID, ok := browse.Scopes[scope]
 	if !ok {
@@ -193,7 +190,7 @@ func (s *server) listEntities(ctx context.Context, sess *session, in listInput) 
 		fmt.Fprintf(&b, "- %s\n", strings.Join(parts, " · "))
 	}
 	if len(rows) >= limit {
-		fmt.Fprintf(&b, "More may exist: call list_entities again with offset %d.\n", in.Offset+limit)
+		fmt.Fprintf(&b, "More may exist. Repeat the same search with offset %d.\n", in.Offset+limit)
 	}
 	return text(b.String()), nil
 }

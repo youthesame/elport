@@ -259,8 +259,12 @@ func TestToolsListWithoutLoginAndLazyAuth(t *testing.T) {
 	login(t, f, kr)
 	f.routes["experiments"] = `[]`
 	res = call(t, cs, "list_entities", nil)
-	if res.IsError || !strings.Contains(texts(res), "No experiments found") {
-		t.Fatalf("login after start should work without restart: %q", texts(res))
+	if res.IsError || !strings.Contains(texts(res), "No experiments found (scope team") {
+		t.Fatalf("login after start should work without restart and default to team scope: %q", texts(res))
+	}
+	reqs := f.requestLog()
+	if len(reqs) == 0 || !strings.Contains(reqs[len(reqs)-1], "scope=2") {
+		t.Fatalf("omitted scope must send scope=2, got %v", reqs)
 	}
 }
 
@@ -282,7 +286,7 @@ func TestListEntities(t *testing.T) {
 	for _, want := range []string{
 		"- #7 · " + item7URL + " · date 2026-11-20 · Buffer A · Ada · category: Reagent · status: OK · tags: PCR, 1,2-x · locked",
 		"- #8 · " + item8URL + " · date 2026-11-21 · Gel · Grace",
-		"offset 6",
+		"Repeat the same search with offset 6.",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
@@ -294,6 +298,12 @@ func TestListEntities(t *testing.T) {
 		if !strings.Contains(last, want) {
 			t.Errorf("search request %q missing %s", last, want)
 		}
+	}
+
+	f.routes["experiments"] = `[]`
+	selfRes := call(t, cs, "list_entities", map[string]any{"scope": "self"})
+	if selfRes.IsError || !strings.Contains(f.requestLog()[len(f.requestLog())-1], "scope=1") {
+		t.Fatalf("explicit scope=self must send scope=1: %v", f.requestLog())
 	}
 
 	res = call(t, cs, "list_entities", map[string]any{"order": "bogus"})
@@ -359,12 +369,13 @@ func TestViewEntityInlinesImagesWithinBudget(t *testing.T) {
 		"----- BEGIN BODY -----\n![x](big.png)", "- [x] Stain", "- links to items/3: Microscope", "- linked from experiments/40: Prep",
 		"### Grace · 2026-11-23 10:00 (edited)\n\nNice",
 		"upload_id 20 · big.png · 800.0 KiB · referenced in the body; not inlined: exceeds the 700 KiB image budget",
-		"upload_id 21 · p1.png", "upload_id 22 · bad.jpg · 10 bytes · referenced in the body; not inlined: content is not a PNG",
+		"upload_id 21 · p1.png · size unknown · referenced in the body; inlined\n",
+		"upload_id 22 · bad.jpg · 10 bytes · referenced in the body; not inlined: content is not a PNG, JPEG, WebP, or GIF image\n",
 		"upload_id 23 · sha.png · 64 bytes · referenced in the body; not inlined: attachment sha.png failed SHA-256",
-		"upload_id 25 · p3.webp · size unknown · referenced in the body; not inlined: exceeds the 700 KiB image budget",
-		"upload_id 27 · i5.png · 64 bytes · referenced in the body; not inlined: at most 6 images per view",
+		"upload_id 25 · p3.webp · size unknown · referenced in the body; not inlined: exceeds the 700 KiB image budget; use get_attachment",
+		"upload_id 27 · i5.png · 64 bytes · referenced in the body; not inlined: at most 6 images per view; use get_attachment",
 		"upload_id 29 · data.csv · 4 bytes · not referenced in the body",
-		"Attachment #21: p1.png", "Attachment #24: p2.gif", "Attachment #26: i4.png",
+		"Attachment upload_id 21: p1.png", "Attachment upload_id 24: p2.gif", "Attachment upload_id 26: i4.png",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
@@ -438,12 +449,12 @@ func TestGetAttachment(t *testing.T) {
 	entityURL := f.srv.URL + "/database.php?mode=view&id=9"
 
 	res := call(t, cs, "get_attachment", map[string]any{"id": "9", "entity": "items", "name": "fig 1.png"})
-	if res.IsError || len(images(res)) != 1 || images(res)[0].MIMEType != "image/png" || !strings.Contains(texts(res), "Attachment #1: Fig 1.PNG") {
+	if res.IsError || len(images(res)) != 1 || images(res)[0].MIMEType != "image/png" || !strings.Contains(texts(res), "Attachment upload_id 1: Fig 1.PNG") {
 		t.Fatalf("image attachment: %q", texts(res))
 	}
 
 	res = call(t, cs, "get_attachment", map[string]any{"id": "9", "entity": "items", "upload_id": 9})
-	if res.IsError || len(images(res)) != 1 || images(res)[0].MIMEType != "image/png" || !strings.Contains(texts(res), "Attachment #9: gel_photo") {
+	if res.IsError || len(images(res)) != 1 || images(res)[0].MIMEType != "image/png" || !strings.Contains(texts(res), "Attachment upload_id 9: gel_photo") {
 		t.Fatalf("extensionless image attachment: %q", texts(res))
 	}
 
@@ -481,7 +492,7 @@ func TestGetAttachment(t *testing.T) {
 	}
 
 	res = call(t, cs, "get_attachment", map[string]any{"id": "9", "entity": "items", "name": ".hidden.txt"})
-	if !res.IsError || !strings.Contains(texts(res), "#1 Fig 1.PNG") {
+	if !res.IsError || !strings.Contains(texts(res), "upload_id 1 Fig 1.PNG") {
 		t.Fatalf("hidden Attachment must be refused with the available list: %q", texts(res))
 	}
 	res = call(t, cs, "get_attachment", map[string]any{"id": "9", "entity": "items"})
