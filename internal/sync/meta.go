@@ -76,47 +76,46 @@ func resolveCatalogID(entries []map[string]any, value any, kind string) (int, er
 
 func remoteTags(remote map[string]any) map[string]bool {
 	out := map[string]bool{}
+	for _, tag := range TagList(remote) {
+		out[tag] = true
+	}
+	return out
+}
+
+func TagList(remote map[string]any) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(raw string) {
+		if t := strings.TrimSpace(raw); t != "" && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
 	if remote == nil {
 		return out
 	}
 	if decoded, ok := remote["tags_decoded"].([]any); ok && len(decoded) > 0 {
 		for _, item := range decoded {
-			m, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			tag := strings.TrimSpace(strField(m, "tag"))
-			if tag != "" {
-				out[tag] = true
+			if m, ok := item.(map[string]any); ok {
+				add(strField(m, "tag"))
 			}
 		}
 		return out
 	}
-	raw, ok := remote["tags"]
-	if !ok || raw == nil {
-		return out
-	}
-	switch v := raw.(type) {
+	switch v := remote["tags"].(type) {
 	case string:
 		for _, part := range strings.FieldsFunc(v, func(r rune) bool { return r == '|' || r == ',' }) {
-			if t := strings.TrimSpace(part); t != "" {
-				out[t] = true
-			}
+			add(part)
 		}
 	case []any:
 		for _, item := range v {
-			if item == nil {
-				continue
-			}
-			if t := strings.TrimSpace(fmt.Sprint(item)); t != "" {
-				out[t] = true
+			if item != nil {
+				add(fmt.Sprint(item))
 			}
 		}
 	case []string:
 		for _, item := range v {
-			if t := strings.TrimSpace(item); t != "" {
-				out[t] = true
-			}
+			add(item)
 		}
 	}
 	return out

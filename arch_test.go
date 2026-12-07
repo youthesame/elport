@@ -75,6 +75,12 @@ var forbiddenImportsByPkg = map[string][]string{
 		modulePrefix + "internal/cli",
 		modulePrefix + "internal/render",
 	},
+	"internal/mcp": {
+		"os/exec",
+		modulePrefix + "internal/plan",
+		modulePrefix + "internal/state",
+		modulePrefix + "internal/cli",
+	},
 	"internal/render": {
 		"os", "os/exec",
 		modulePrefix + "internal/config",
@@ -477,6 +483,18 @@ func TestArchRulesCatchViolations(t *testing.T) {
 			relPath:   "internal/client/c.go",
 			src:       "package client\nimport \"net/http\"\nvar _ = http.DefaultClient\n",
 			wantMatch: "net/http.DefaultClient is forbidden",
+		},
+		{
+			name:      "plan import in mcp rejected",
+			relPath:   "internal/mcp/tools.go",
+			src:       "package mcp\nimport \"github.com/youthesame/elport/internal/plan\"\nvar _ = plan.Result{}\n",
+			wantMatch: `must not import "github.com/youthesame/elport/internal/plan"`,
+		},
+		{
+			name:      "state import in mcp rejected",
+			relPath:   "internal/mcp/tools.go",
+			src:       "package mcp\nimport \"github.com/youthesame/elport/internal/state\"\nvar _ = state.Save\n",
+			wantMatch: `must not import "github.com/youthesame/elport/internal/state"`,
 		},
 		{
 			name:      "os import in render rejected",

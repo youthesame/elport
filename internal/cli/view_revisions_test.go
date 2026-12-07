@@ -52,6 +52,11 @@ func TestViewFlagValidation(t *testing.T) {
 		{"view", "--attachment", "a.csv", "-o", "out", "5"},
 		{"view", "--attachment=", "5"},
 		{"view", "-o", "", "5"},
+		{"view", "--attachment-id", "3", "--json", "5"},
+		{"view", "--attachment-id", "3", "--attachment", "a.csv", "5"},
+		{"view", "--attachment-id", "3", "-o", "out", "5"},
+		{"view", "--attachment-id", "0", "5"},
+		{"view", "--attachment-id", "x", "5"},
 	} {
 		if code, _, _ := run(env, args...); code != cli.ExitUsage {
 			t.Errorf("%v: exit = %d, want %d", args, code, cli.ExitUsage)
@@ -128,6 +133,41 @@ func TestViewAttachmentWritesVerifiedBytesToStdout(t *testing.T) {
 	}
 	if names := dirNames(t, work); len(names) != 0 {
 		t.Fatalf("view --attachment must not write local files: %v", names)
+	}
+}
+
+func TestViewAttachmentIDWritesVerifiedBytesToStdout(t *testing.T) {
+	f := newFakeELab(t)
+	work := t.TempDir()
+	env := f.env(work, false)
+	f.raw["GET experiments/42/uploads"] = `[
+		{"id":12,"real_name":"image.png","hash_algorithm":"sha256","hash":"` + sha("second") + `"},
+		{"id":13,"real_name":".secret"},
+		{"id":14,"real_name":"bad.bin","hash_algorithm":"sha256","hash":"` + sha("expected") + `"}
+	]`
+	f.raw["GET experiments/42/uploads/12"] = "second"
+	f.raw["GET experiments/42/uploads/13"] = "hidden"
+	f.raw["GET experiments/42/uploads/14"] = "tampered"
+
+	code, stdout, stderr := run(env, "view", "--attachment-id", "12", f.srv.URL+"/experiments.php?mode=view&id=42")
+	if code != cli.ExitOK || stdout != "second" {
+		t.Fatalf("--attachment-id via Entity URL: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr = run(env, "view", "42", "--attachment-id", "13")
+	if code != cli.ExitError || stdout != "" || !strings.Contains(stderr, "available: #12 image.png, #14 bad.bin") {
+		t.Fatalf("hidden attachment id must miss: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr = run(env, "view", "42", "--attachment-id", "14")
+	if code != cli.ExitError || stdout != "" || !strings.Contains(stderr, "SHA-256") {
+		t.Fatalf("hash mismatch must fail: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	f.reset()
+	code, stdout, stderr = run(f.env(work, true), "view", "42", "--attachment-id", "12")
+	if code != cli.ExitError || stdout != "" || !strings.Contains(stderr, "refusing to write attachment to a terminal") {
+		t.Fatalf("terminal stdout must be refused: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if got := f.reset(); len(got) != 0 {
+		t.Fatalf("terminal refusal must not reach the server: %v", got)
 	}
 }
 

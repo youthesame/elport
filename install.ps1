@@ -63,7 +63,22 @@ try {
 
         Expand-Archive -Force -Path $zipPath -DestinationPath $Tmp
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-        Copy-Item -Force -Path (Join-Path $Tmp "elport.exe") -Destination (Join-Path $InstallDir "elport.exe")
+        $Dest = Join-Path $InstallDir "elport.exe"
+        $OldPath = $null
+        if (Test-Path -LiteralPath $Dest) {
+            $OldPath = Join-Path $InstallDir (".elport.exe.old-" + [Guid]::NewGuid().ToString("N"))
+            Move-Item -LiteralPath $Dest -Destination $OldPath
+        }
+        try {
+            Copy-Item -Force -Path (Join-Path $Tmp "elport.exe") -Destination $Dest
+        } catch {
+            if ($OldPath) {
+                Move-Item -Force -LiteralPath $OldPath -Destination $Dest -ErrorAction SilentlyContinue
+            }
+            throw
+        }
+        Get-ChildItem -LiteralPath $InstallDir -Force -Filter ".elport.exe.old*" -ErrorAction SilentlyContinue |
+            ForEach-Object { Remove-Item -Force -LiteralPath $_.FullName -ErrorAction SilentlyContinue }
 
         if (-not $env:ELPORT_NO_MODIFY_PATH) {
             $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -76,7 +91,12 @@ try {
             if (-not $alreadyInPath) {
                 $newPath = if ($userPath) { "$userPath;$InstallDir" } else { $InstallDir }
                 [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-                Write-Output "Added $InstallDir to your user PATH (restart your terminal to use 'elport')."
+                Write-Output "Added $InstallDir to your user PATH."
+            }
+            $sessionEntries = if ($env:Path) { $env:Path.Split(";") | ForEach-Object { $_.Trim().TrimEnd("\") } } else { @() }
+            $inSession = $sessionEntries | Where-Object { $_.Equals($normalizedDir, [System.StringComparison]::OrdinalIgnoreCase) }
+            if (-not $inSession) {
+                $env:Path = if ($env:Path) { "$InstallDir;$env:Path" } else { $InstallDir }
             }
         }
         Write-Output "Installed elport $Tag to $(Join-Path $InstallDir 'elport.exe')"

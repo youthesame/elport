@@ -7,6 +7,7 @@
 
 - **読む・探す**: エンティティの検索や閲覧、リビジョン・コメント・添付ファイルの確認、手元への一括保存ができます。
 - **書く・同期する**: ローカルの Markdown ドキュメント 1 件が eLabFTW のエンティティ 1 件に対応し、`push` は参照ファイルを自動アップロードして競合確認後に送信します。
+- **AI 連携（MCP & CLI）**: Claude Desktop 等の MCP クライアントからエンティティや図・添付データを読み取り専用で参照でき、コーディングエージェントからはローカルドキュメントの作成・`push` まで行えます。
 - **安全に使える**: リモートのエンティティや添付ファイルを削除する機能を持たず、ローカルの読み取り専用モードを備え、テレメトリも送信しません。
 
 ## インストール
@@ -132,9 +133,22 @@ Raw data: [raw.csv](data/raw.csv)
 
 ## AI エージェントとの連携
 
-elport は単一静的バイナリとして動作し、MCP サーバーや追加ランタイムなしで AI エージェントから直接利用できます。
+### 読み取り専用 MCP で参照する（Claude Desktop・Cursor・VS Code・Codex など）
 
-- **内蔵ガイド**: `elport help agents` を実行するか、[skills/elport/SKILL.md](skills/elport/SKILL.md) を導入すると、インストール済みの版に一致したガイドをエージェントが参照できます。
+```sh
+elport mcp install
+```
+
+ログイン・Claude Desktop 設定・他クライアント用設定の表示をまとめて行います。「最近の CRISPR 実験をまとめて」「ID 42 の図・コメント・CSV を見て考察して」のように自然言語で参照できます（`elport mcp` は読み取り専用）。
+
+### CLI + Skill で執筆・同期する（Claude Code・Codex・Antigravity など）
+
+```sh
+npx skills add youthesame/elport
+```
+
+[skills/elport/SKILL.md](skills/elport/SKILL.md) を導入し、必要なときだけエージェントに `elport help agents` を読ませて閲覧からローカル Markdown・図表の作成、`elport push` まで任せられます。Skill なしでも、チャットや `AGENTS.md` で最初に `elport help agents` を実行させるだけで使えます。
+
 - **読み取り専用モード**: `ELPORT_READ_ONLY=1` または設定の `read_only = true` で、`new`・`comment`・ドライランなしの `push` をローカル側で拒否できます。
 - **安全な出力**: パイプ時は `--json`・`revisions --rev`・`view --attachment` を生データのまま出力し、端末表示では制御文字をエスケープします。
 
@@ -170,10 +184,11 @@ elport は単一静的バイナリとして動作し、MCP サーバーや追加
 
 | コマンド | 概要 |
 |---|---|
-| `login [<profile>]` | `base_url` を `config.toml`、`api_key` を OS キーリングに保存します。 |
+| `login [<profile>]` | 接続確認のうえ、`base_url` を `config.toml`、`api_key` を OS キーリングに保存します。 |
 | `logout [<profile>]` | 保存済みの `api_key` を削除し、`base_url` は残します。 |
 | `profile [use <name>]` | プロファイル一覧を表示、または既定を切り替えます。 |
 | `whoami` | 認証状態、サーバーバージョン、読み取り専用状態を確認します。 |
+| `mcp [install]` | 読み取り専用 MCP サーバーを stdio で起動します（`install` でクライアントを設定）。 |
 | `self-update` | SHA-256 を検証したうえで、このバイナリを GitHub の最新リリースに置き換えます（`--check` は確認のみ、`--version vX.Y.Z` でリリースを指定。Homebrew・Nix・`go install` 版は各パッケージマネージャーでの更新を案内します）。 |
 
 **共通オプション**: `-n`/`--dry-run` は送信せずリハーサル、`-f`/`--force` はリモート変更を上書き、`-y`/`--yes` は確認プロンプトをスキップ、`--profile <name>` と `--entity {experiments,items}` で対象を指定します。

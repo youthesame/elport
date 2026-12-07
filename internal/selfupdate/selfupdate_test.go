@@ -547,7 +547,7 @@ func TestReplaceExecutablePOSIX(t *testing.T) {
 	if err := os.Chmod(exe, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := replaceExecutable(exe, []byte("new"), false, os.Rename); err != nil {
+	if err := replaceExecutable(exe, []byte("new"), false, os.Rename, os.Remove); err != nil {
 		t.Fatal(err)
 	}
 	if readFile(t, exe) != "new" {
@@ -564,7 +564,7 @@ func TestReplaceExecutablePOSIX(t *testing.T) {
 	}
 
 	failing := func(string, string) error { return errors.New("boom") }
-	if err := replaceExecutable(exe, []byte("newer"), false, failing); err == nil || readFile(t, exe) != "new" {
+	if err := replaceExecutable(exe, []byte("newer"), false, failing, os.Remove); err == nil || readFile(t, exe) != "new" {
 		t.Fatalf("failed rename: err=%v", err)
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
@@ -579,7 +579,7 @@ func TestReplaceExecutableWindowsFlow(t *testing.T) {
 	if err := os.WriteFile(old, []byte("stale"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := replaceExecutable(exe, []byte("new"), true, os.Rename); err != nil {
+	if err := replaceExecutable(exe, []byte("new"), true, os.Rename, os.Remove); err != nil {
 		t.Fatal(err)
 	}
 	if readFile(t, exe) != "new" {
@@ -597,7 +597,7 @@ func TestReplaceExecutableWindowsFlow(t *testing.T) {
 		}
 		return os.Rename(a, b)
 	}
-	err := replaceExecutable(exe, []byte("newer"), true, rollbackOK)
+	err := replaceExecutable(exe, []byte("newer"), true, rollbackOK, os.Remove)
 	if err == nil || !strings.Contains(err.Error(), "install blocked") || readFile(t, exe) != "new" {
 		t.Fatalf("rollback: err=%v", err)
 	}
@@ -613,11 +613,65 @@ func TestReplaceExecutableWindowsFlow(t *testing.T) {
 		}
 		return os.Rename(a, b)
 	}
-	err = replaceExecutable(exe, []byte("newest"), true, rollbackFails)
-	if err == nil || !strings.Contains(err.Error(), "rename 2 failed") || !strings.Contains(err.Error(), "rename 3 failed") || !strings.Contains(err.Error(), old) {
-		t.Fatalf("failed rollback err = %v", err)
+	err = replaceExecutable(exe, []byte("newest"), true, rollbackFails, os.Remove)
+	kept := oldFiles(t, dir)
+	if err == nil || !strings.Contains(err.Error(), "rename 2 failed") || !strings.Contains(err.Error(), "rename 3 failed") || len(kept) != 1 || !strings.Contains(err.Error(), kept[0]) {
+		t.Fatalf("failed rollback err = %v (old files %v)", err, kept)
 	}
-	if readFile(t, old) != "new" {
+	if readFile(t, kept[0]) != "new" {
 		t.Fatal("previous binary not preserved at old path")
+	}
+}
+
+func oldFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, ".elport.exe.old*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return matches
+}
+
+func TestReplaceExecutableWindowsSurvivesLockedOldBinary(t *testing.T) {
+	exe := writeExe(t, t.TempDir(), "elport.exe")
+	dir := filepath.Dir(exe)
+	locked := map[string]bool{}
+	renameLikeWindows := func(a, b string) error {
+		if locked[b] {
+			return fmt.Errorf("rename %s: Access is denied", b)
+		}
+		return os.Rename(a, b)
+	}
+	removeLocked := func(p string) error {
+		if strings.Contains(filepath.Base(p), ".old") {
+			locked[p] = true
+			return fmt.Errorf("remove %s: The process cannot access the file because it is being used by another process", p)
+		}
+		return os.Remove(p)
+	}
+
+	if err := replaceExecutable(exe, []byte("v2"), true, renameLikeWindows, removeLocked); err != nil {
+		t.Fatalf("first update: %v", err)
+	}
+	first := oldFiles(t, dir)
+	if readFile(t, exe) != "v2" || len(first) != 1 || readFile(t, first[0]) != "old" {
+		t.Fatalf("first update left %v", first)
+	}
+
+	if err := replaceExecutable(exe, []byte("v3"), true, renameLikeWindows, removeLocked); err != nil {
+		t.Fatalf("second update with the first old binary still locked: %v", err)
+	}
+	if readFile(t, exe) != "v3" || len(oldFiles(t, dir)) != 2 {
+		t.Fatalf("second update: exe=%q old=%v", readFile(t, exe), oldFiles(t, dir))
+	}
+
+	if err := replaceExecutable(exe, []byte("v4"), true, os.Rename, os.Remove); err != nil {
+		t.Fatalf("third update: %v", err)
+	}
+	if readFile(t, exe) != "v4" || len(oldFiles(t, dir)) != 0 {
+		t.Fatalf("unlocked old binaries must be cleaned up: %v", oldFiles(t, dir))
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Fatalf("leftover files: %v", entries)
 	}
 }

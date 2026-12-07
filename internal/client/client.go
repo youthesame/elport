@@ -55,6 +55,14 @@ func (e ConnectionError) Unwrap() error {
 	return e.Err
 }
 
+type ResponseTooLargeError struct {
+	Limit int64
+}
+
+func (e ResponseTooLargeError) Error() string {
+	return fmt.Sprintf("response exceeds the %d-byte size limit", e.Limit)
+}
+
 type Option func(*options)
 
 type options struct {
@@ -62,6 +70,13 @@ type options struct {
 	idleTimeout time.Duration
 	rootCAs     *x509.CertPool
 	readOnly    bool
+	maxBytes    int64
+}
+
+func WithMaxResponseBytes(limit int64) Option {
+	return func(o *options) {
+		o.maxBytes = limit
+	}
 }
 
 func WithTimeouts(dial, idle time.Duration) Option {
@@ -95,6 +110,7 @@ type Client struct {
 	idleTimeout time.Duration
 	httpClient  *http.Client
 	readOnly    bool
+	maxBytes    int64
 
 	mu       sync.Mutex
 	identity map[string]any
@@ -247,6 +263,7 @@ func New(baseURL string, apiKey config.APIKey, verifySSL bool, opts ...Option) (
 		idleTimeout: cfg.idleTimeout,
 		httpClient:  hc,
 		readOnly:    cfg.readOnly,
+		maxBytes:    cfg.maxBytes,
 		catalogs:    map[string][]map[string]any{},
 	}, nil
 }
@@ -292,7 +309,10 @@ func normalizeEntity(entity map[string]any) map[string]any {
 	return entity
 }
 
-func readAllWithIdleTimeout(ctx context.Context, r io.Reader, idle time.Duration, cancel context.CancelFunc) ([]byte, error) {
+func readAllWithIdleTimeout(ctx context.Context, r io.Reader, idle time.Duration, cancel context.CancelFunc, limit int64) ([]byte, error) {
+	if limit > 0 {
+		r = io.LimitReader(r, limit+1)
+	}
 	var timedOut atomic.Bool
 	timer := time.AfterFunc(idle, func() {
 		timedOut.Store(true)
@@ -307,6 +327,9 @@ func readAllWithIdleTimeout(ctx context.Context, r io.Reader, idle time.Duration
 		n, err := r.Read(buf)
 		if n > 0 {
 			out.Write(buf[:n])
+			if limit > 0 && int64(out.Len()) > limit {
+				return nil, ResponseTooLargeError{Limit: limit}
+			}
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -357,7 +380,10 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, err := readAllWithIdleTimeout(reqCtx, resp.Body, c.idleTimeout, cancel)
+	data, err := readAllWithIdleTimeout(reqCtx, resp.Body, c.idleTimeout, cancel, c.maxBytes)
+	if errors.As(err, new(ResponseTooLargeError)) {
+		return 0, nil, nil, err
+	}
 	if err != nil {
 		return 0, nil, nil, ConnectionError{Root: c.root, Err: err}
 	}

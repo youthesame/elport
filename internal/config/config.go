@@ -398,6 +398,47 @@ func Resolve(data *Data, cliProfile, metaProfile string, kr Keyring, warn io.Wri
 	if envURL != "" && envKey != "" {
 		return name, strings.TrimRight(envURL, "/"), NewAPIKey(envKey), true, nil
 	}
+	return resolveStored(data, name, kr, warn)
+}
+
+func ResolveUserOnly(profile string, kr Keyring, warn io.Writer) (string, string, APIKey, bool, error) {
+	cfgPath, err := ConfigPath()
+	if err != nil {
+		return "", "", APIKey{}, false, err
+	}
+	raw, err := readTOML(cfgPath)
+	if err != nil {
+		return "", "", APIKey{}, false, err
+	}
+	userProfiles := map[string]bool{}
+	for name := range profilesMap(raw) {
+		userProfiles[name] = true
+	}
+	data := &Data{Raw: raw, UserProfiles: userProfiles}
+	name, err := ProfileName(data, profile, "")
+	if err != nil {
+		return "", "", APIKey{}, false, err
+	}
+	resolved, baseURL, key, verifySSL, err := resolveStored(data, name, kr, warn)
+	if err != nil {
+		return name, "", APIKey{}, false, err
+	}
+	return resolved, baseURL, key, verifySSL, nil
+}
+
+func UserVerifySSL(name string) bool {
+	cfgPath, err := ConfigPath()
+	if err != nil {
+		return true
+	}
+	raw, err := readTOML(cfgPath)
+	if err != nil {
+		return true
+	}
+	return boolDefaultTrue(profileEntry(raw, name), "verify_ssl")
+}
+
+func resolveStored(data *Data, name string, kr Keyring, warn io.Writer) (string, string, APIKey, bool, error) {
 	var prof map[string]any
 	if data != nil {
 		if data.UserProfiles != nil && !data.UserProfiles[name] {

@@ -26,7 +26,7 @@ func TestReadAllWithIdleTimeoutRejectsEOFOnTimeoutCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	_, err := readAllWithIdleTimeout(ctx, &eofOnCancelReader{ctx: ctx}, 20*time.Millisecond, cancel)
+	_, err := readAllWithIdleTimeout(ctx, &eofOnCancelReader{ctx: ctx}, 20*time.Millisecond, cancel, 0)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded on timeout-triggered EOF, got %v", err)
 	}
