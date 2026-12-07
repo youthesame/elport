@@ -132,19 +132,12 @@ On `push`, elport uploads every referenced local file and rewrites paths to eLab
 
 ## Using with AI agents
 
-elport works with AI agents in two ways, both from the same single static binary with no extra runtime:
+elport ships as a single static binary with no extra runtime, supporting both coding agents and desktop chat apps:
 
-- **CLI + Skill (zero overhead)**: agents with a shell run elport commands directly. Run `elport help agents`, or install [skills/elport/SKILL.md](skills/elport/SKILL.md) so the agent always reads the guide matching your installed version. This is the only way for an agent to write (`push`, `new`, `comment`).
-- **Built-in read-only MCP server**: `elport mcp` serves four read-only tools over stdio for chat apps such as Claude Desktop: `list_entities`, `view_entity` (body, steps, linked entities, comments, attachment manifest, and inline images), `get_attachment`, and `revisions`. It never writes to eLabFTW, ignores `ELABFTW_*` variables and project `.elport.toml` files, and reads only the profile in `~/.config/elport/config.toml`, so a read-only API key is enough. Two lines set it up on Windows:
-
-  ```powershell
-  irm -UseBasicParsing https://raw.githubusercontent.com/youthesame/elport/main/install.ps1 | iex
-  elport mcp install
-  ```
-
-  On macOS or Linux, install with Homebrew or the shell script above, then run `elport mcp install`. It logs in if needed (`--profile <name>` picks the profile), adds `elport` to Claude Desktop's `claude_desktop_config.json` (or the file given with `--config <path>`) while keeping your other settings, and prints ready-to-paste setup for Claude Code, Codex CLI, VS Code, Cursor, and Google Antigravity. Restart the MCP client after `elport self-update`.
+- **Coding agents (CLI + Skill)**: run `elport help agents`, or install [skills/elport/SKILL.md](skills/elport/SKILL.md) so the agent always reads the guide matching your installed version.
+- **Desktop chat apps (read-only MCP)**: run `elport mcp install` to log in, configure Claude Desktop, and print setup for other MCP clients (`elport mcp` never writes to eLabFTW).
 - **Read-only mode**: set `ELPORT_READ_ONLY=1` or `read_only = true` in config to block `new`, `comment`, and live `push` locally.
-- **Clean output**: `--json`, `revisions --rev`, `view --attachment`, and `view --attachment-id` write raw bytes when piped, while terminal output escapes control characters.
+- **Clean output**: `--json`, `revisions --rev`, and `view --attachment` write raw bytes when piped, while terminal output escapes control characters.
 
 ## Commands
 
@@ -155,7 +148,7 @@ Document commands default to `report.md`, and sync commands also accept a direct
 | Command | Summary |
 |---|---|
 | `list` | List or search entities (`-q`, `--tag`, `--scope`, `--order`, `--all`, `--json`). |
-| `view <id>` | Print an entity body, save a snapshot (`-o <dir>`), print raw JSON (`--json`), or stream an attachment (`--attachment <name>` or `--attachment-id <upload id>`). |
+| `view <id>` | Print an entity body, save a snapshot (`-o <dir>`), print raw JSON (`--json`), or stream an attachment (`--attachment <name>`). |
 | `revisions [<doc-or-id>]` | List body revisions, or print one verbatim with `--rev <id>`. |
 | `comments [<id>]` | Print remote comments to the terminal. |
 | `activity` | Show a daily creation heatmap (`--team` groups by author). |
@@ -178,11 +171,11 @@ Document commands default to `report.md`, and sync commands also accept a direct
 
 | Command | Summary |
 |---|---|
-| `login [<profile>]` | Check the API key with the server (`GET /users/me`), then save `base_url` in `config.toml` and `api_key` in the OS keyring. Points to `<base_url>/ucp.php?tab=3` to create a key. |
+| `login [<profile>]` | Verify and save `base_url` in `config.toml` and `api_key` in the OS keyring. |
 | `logout [<profile>]` | Remove the stored `api_key` and keep `base_url`. |
 | `profile [use <name>]` | List profiles or switch the default. |
 | `whoami` | Show auth details, server version, and read-only state. |
-| `mcp [install]` | Serve read-only eLabFTW tools to an MCP client over stdio; `mcp install` logs in if needed, configures Claude Desktop, and prints setup for other clients. |
+| `mcp [install]` | Serve read-only MCP tools over stdio, or configure MCP clients with `install`. |
 | `self-update` | Replace this binary with the latest GitHub release after verifying its SHA-256 (`--check` only reports; `--version vX.Y.Z` picks a release; Homebrew, Nix, and `go install` builds are pointed to their package manager). |
 
 **Shared options**: `-n`/`--dry-run` previews a push; `-f`/`--force` overwrites remote changes; `-y`/`--yes` skips confirmation prompts; `--profile <name>` and `--entity {experiments,items}` choose the target.
