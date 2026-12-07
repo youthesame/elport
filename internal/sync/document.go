@@ -498,12 +498,14 @@ func ReversibleUploads(uploads []transclude.Upload) []transclude.Upload {
 	return out
 }
 
+const unmatchedWarning = "warning: attachment not found among this entity's uploads, kept as a URL (not downloaded, not localized): %s\n"
+
 func WarnUnmatchedAttachments(body string, uploads []transclude.Upload, baseURL string, stderr io.Writer) {
 	if stderr == nil {
 		return
 	}
 	for _, name := range transclude.UnmatchedDownloadURLs(body, uploads, baseURL) {
-		_, _ = fmt.Fprintf(stderr, "warning: attachment not found among this entity's uploads, kept as a URL (not downloaded, not localized): %s\n", name)
+		_, _ = fmt.Fprintf(stderr, unmatchedWarning, name)
 	}
 }
 

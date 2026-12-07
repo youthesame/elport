@@ -1,16 +1,20 @@
 package selfupdate
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 type renameFunc func(oldpath, newpath string) error
 
-func replaceExecutable(target string, data []byte, windows bool, rename renameFunc) error {
+type removeFunc func(path string) error
+
+func replaceExecutable(target string, data []byte, windows bool, rename renameFunc, remove removeFunc) error {
 	dir, base := filepath.Dir(target), filepath.Base(target)
 	mode := fs.FileMode(0o755)
 	if st, err := os.Stat(target); err == nil {
@@ -44,8 +48,8 @@ func replaceExecutable(target string, data []byte, windows bool, rename renameFu
 		return nil
 	}
 
-	oldPath := filepath.Join(dir, "."+base+".old")
-	_ = os.Remove(oldPath)
+	oldPrefix := "." + base + ".old"
+	oldPath := filepath.Join(dir, oldPrefix+"-"+rand.Text())
 	if err := rename(target, oldPath); err != nil {
 		return fmt.Errorf("move running binary aside: %w", err)
 	}
@@ -56,6 +60,12 @@ func replaceExecutable(target string, data []byte, windows bool, rename renameFu
 		return fmt.Errorf("install new binary: %w", err)
 	}
 	installed = true
-	_ = os.Remove(oldPath)
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), oldPrefix) {
+				_ = remove(filepath.Join(dir, e.Name()))
+			}
+		}
+	}
 	return nil
 }

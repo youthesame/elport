@@ -132,11 +132,19 @@ Raw data: [raw.csv](data/raw.csv)
 
 ## AI エージェントとの連携
 
-elport は単一静的バイナリとして動作し、MCP サーバーや追加ランタイムなしで AI エージェントから直接利用できます。
+elport は同じ単一静的バイナリのまま、追加ランタイムなしで 2 通りの方法で AI エージェントから利用できます。
 
-- **内蔵ガイド**: `elport help agents` を実行するか、[skills/elport/SKILL.md](skills/elport/SKILL.md) を導入すると、インストール済みの版に一致したガイドをエージェントが参照できます。
+- **CLI + Skill（オーバーヘッドなし）**: シェルを使えるエージェントは elport コマンドを直接実行します。`elport help agents` を実行するか、[skills/elport/SKILL.md](skills/elport/SKILL.md) を導入すると、インストール済みの版に一致したガイドをエージェントが参照できます。エージェントが書き込み（`push`・`new`・`comment`）を行えるのはこの方法だけです。
+- **内蔵の読み取り専用 MCP サーバー**: `elport mcp` は Claude Desktop などのチャットアプリ向けに、読み取り専用の 4 ツールを stdio で提供します。`list_entities`、`view_entity`（本文・ステップ・リンク先エンティティ・コメント・添付ファイル一覧・本文中の画像）、`get_attachment`、`revisions` です。eLabFTW へは一切書き込まず、`ELABFTW_*` 環境変数やプロジェクトの `.elport.toml` を無視して `~/.config/elport/config.toml` のプロファイルだけを使うため、読み取り専用 API キーで十分です。Windows では 2 行で設定できます。
+
+  ```powershell
+  irm -UseBasicParsing https://raw.githubusercontent.com/youthesame/elport/main/install.ps1 | iex
+  elport mcp install
+  ```
+
+  macOS / Linux では Homebrew か上記のシェルスクリプトでインストールし、`elport mcp install` を実行します。必要ならログインし（`--profile <name>` でプロファイルを指定）、他の設定を保ったまま Claude Desktop の `claude_desktop_config.json`（`--config <path>` で別ファイルも指定可）に `elport` を追加し、Claude Code・Codex CLI・VS Code・Cursor・Google Antigravity 向けの設定をそのまま貼り付けられる形で表示します。`elport self-update` の後は MCP クライアントを再起動してください。
 - **読み取り専用モード**: `ELPORT_READ_ONLY=1` または設定の `read_only = true` で、`new`・`comment`・ドライランなしの `push` をローカル側で拒否できます。
-- **安全な出力**: パイプ時は `--json`・`revisions --rev`・`view --attachment` を生データのまま出力し、端末表示では制御文字をエスケープします。
+- **安全な出力**: パイプ時は `--json`・`revisions --rev`・`view --attachment`・`view --attachment-id` を生データのまま出力し、端末表示では制御文字をエスケープします。
 
 ## コマンド一覧
 
@@ -147,7 +155,7 @@ elport は単一静的バイナリとして動作し、MCP サーバーや追加
 | コマンド | 概要 |
 |---|---|
 | `list` | エンティティを一覧・検索します（`-q`、`--tag`、`--scope`、`--order`、`--all`、`--json`）。 |
-| `view <id>` | 本文を表示します。`-o <dir>` で添付込み保存、`--json` で生 JSON、`--attachment <name>` で添付 1 件を出力。 |
+| `view <id>` | 本文を表示します。`-o <dir>` で添付込み保存、`--json` で生 JSON、`--attachment <name>` または `--attachment-id <upload id>` で添付 1 件を出力。 |
 | `revisions [<doc-or-id>]` | 本文のリビジョン一覧を表示します。`--rev <id>` で 1 件の本文をそのまま出力。 |
 | `comments [<id>]` | リモートのコメントを端末に表示します。 |
 | `activity` | 作成数の日次ヒートマップを表示します（`--team` で著者別）。 |
@@ -170,10 +178,11 @@ elport は単一静的バイナリとして動作し、MCP サーバーや追加
 
 | コマンド | 概要 |
 |---|---|
-| `login [<profile>]` | `base_url` を `config.toml`、`api_key` を OS キーリングに保存します。 |
+| `login [<profile>]` | API キーをサーバーで確認（`GET /users/me`）してから、`base_url` を `config.toml`、`api_key` を OS キーリングに保存します。キーの作成先 `<base_url>/ucp.php?tab=3` も案内します。 |
 | `logout [<profile>]` | 保存済みの `api_key` を削除し、`base_url` は残します。 |
 | `profile [use <name>]` | プロファイル一覧を表示、または既定を切り替えます。 |
 | `whoami` | 認証状態、サーバーバージョン、読み取り専用状態を確認します。 |
+| `mcp [install]` | 読み取り専用の eLabFTW ツールを stdio で MCP クライアントに提供します。`mcp install` は必要ならログインし、Claude Desktop を設定し、他のクライアント向けの設定を表示します。 |
 | `self-update` | SHA-256 を検証したうえで、このバイナリを GitHub の最新リリースに置き換えます（`--check` は確認のみ、`--version vX.Y.Z` でリリースを指定。Homebrew・Nix・`go install` 版は各パッケージマネージャーでの更新を案内します）。 |
 
 **共通オプション**: `-n`/`--dry-run` は送信せずリハーサル、`-f`/`--force` はリモート変更を上書き、`-y`/`--yes` は確認プロンプトをスキップ、`--profile <name>` と `--entity {experiments,items}` で対象を指定します。

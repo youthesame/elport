@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/pflag"
 
+	"github.com/youthesame/elport/internal/browse"
 	"github.com/youthesame/elport/internal/help"
 	"github.com/youthesame/elport/internal/selfupdate"
 )
@@ -21,7 +22,7 @@ var (
 	entities = []string{"experiments", "items"}
 	formats  = []string{"markdown", "html"}
 	scopes   = []string{"self", "team", "all"}
-	orders   = []string{"cat", "comment", "customid", "date", "id", "lastchange", "rating", "status", "title", "user"}
+	orders   = browse.Orders
 	sorts    = []string{"asc", "desc"}
 )
 
@@ -64,6 +65,8 @@ type Command struct {
 	Base          bool
 	Resolved      bool
 	Attachment    string
+	AttachmentID  int
+	ConfigPath    string
 	Rev           int
 	HasRev        bool
 	Check         bool
@@ -152,16 +155,17 @@ func rootHelp() string {
 		"  view        read a remote entity (-o DIR saves a local snapshot)\n" +
 		"  clone       start a local document from an existing entity (to read, use view)\n" +
 		"  whoami      show the authenticated user and active team\n" +
-		"  login       store base_url and api_key for a profile\n" +
+		"  login       verify and store base_url and api_key for a profile\n" +
 		"  logout      remove the stored api_key for a profile\n" +
 		"  profile     list profiles or select the default with 'use'\n" +
-		"  self-update replace this binary with a GitHub release (--check only reports)\n\n" +
+		"  self-update replace this binary with a GitHub release (--check only reports)\n" +
+		"  mcp         serve read-only eLabFTW tools over MCP stdio ('mcp install' sets up clients)\n\n" +
 		"side effects:\n" +
 		"  read-only       list, view (without -o), activity, comments, revisions,\n" +
 		"                  status, diff, whoami, profile list, push -n,\n" +
-		"                  self-update --check\n" +
+		"                  self-update --check, mcp\n" +
 		"  local writes    pull, fetch, clone, merge, view -o DIR, login, logout,\n" +
-		"                  profile use, self-update\n" +
+		"                  profile use, self-update, mcp install\n" +
 		"  remote writes   push (without -n; also writes locally),\n" +
 		"                  new (also writes locally), comment\n\n" +
 		"defaults & auth:\n" +
@@ -196,6 +200,10 @@ func subcommandUsage(name string) string {
 		return "usage: elport profile [list|use] [name]"
 	case "self-update":
 		return "usage: elport self-update [--check] [--version vX.Y.Z] [-y]"
+	case "mcp":
+		return "usage: elport mcp [install] [--profile NAME] [--config PATH]\n\n" +
+			"elport mcp           serve read-only eLabFTW tools to an MCP client over stdin/stdout\n" +
+			"elport mcp install   log in if needed, add elport to Claude Desktop, print setup for other clients"
 	default:
 		return fmt.Sprintf("usage: elport %s [options]", name)
 	}
@@ -306,6 +314,7 @@ func Parse(args []string, stdout io.Writer) (*Command, int, error) {
 		fs.StringVarP(&cmd.Output, "output", "o", "", "write body and attachments into DIR")
 		fs.BoolVar(&cmd.JSON, "json", false, "emit the raw API entity as JSON")
 		fs.StringVar(&cmd.Attachment, "attachment", "", "write one attachment to stdout")
+		addDecimalIntFlag(fs, &cmd.AttachmentID, "attachment-id", 0, "write the attachment with this upload id to stdout")
 		fs.StringVar(&cmd.Profile, "profile", "", "config profile to use")
 	case "clone":
 		fs.StringVar(&cmd.AllRoot, "all", "", "clone every entity not yet under ROOT")
@@ -323,6 +332,9 @@ func Parse(args []string, stdout io.Writer) (*Command, int, error) {
 		fs.BoolVar(&cmd.Check, "check", false, "report the current and target versions without replacing anything")
 		fs.StringVar(&cmd.TargetVersion, "version", "", "install this release tag instead of the latest (allows downgrades)")
 		fs.BoolVarP(&cmd.Yes, "yes", "y", false, "replace the binary without a confirmation prompt")
+	case "mcp":
+		fs.StringVar(&cmd.Profile, "profile", "", "user config profile to use (default: default_profile)")
+		fs.StringVar(&cmd.ConfigPath, "config", "", "mcp install: write this Claude Desktop config file instead of the detected one")
 	case "login", "logout", "profile":
 	default:
 		return nil, ExitUsage, usageError{msg: fmt.Sprintf("unknown command %q (run `elport --help` for usage)", name)}
@@ -412,13 +424,16 @@ func Parse(args []string, stdout io.Writer) (*Command, int, error) {
 			return nil, ExitUsage, usageError{msg: "view requires <id-or-url>"}
 		}
 		modes := 0
-		for _, flag := range []string{"json", "attachment", "output"} {
+		for _, flag := range []string{"json", "attachment", "attachment-id", "output"} {
 			if fs.Changed(flag) {
 				modes++
 			}
 		}
 		if modes > 1 {
-			return nil, ExitUsage, usageError{msg: "--json, --attachment, and -o/--output cannot be used together"}
+			return nil, ExitUsage, usageError{msg: "--json, --attachment, --attachment-id, and -o/--output cannot be used together"}
+		}
+		if fs.Changed("attachment-id") && cmd.AttachmentID <= 0 {
+			return nil, ExitUsage, usageError{msg: "--attachment-id must be a positive integer"}
 		}
 		if fs.Changed("attachment") && cmd.Attachment == "" {
 			return nil, ExitUsage, usageError{msg: "--attachment requires a name"}
@@ -427,6 +442,18 @@ func Parse(args []string, stdout io.Writer) (*Command, int, error) {
 			return nil, ExitUsage, usageError{msg: "-o/--output requires a directory"}
 		}
 		cmd.ID = pos[0]
+	case "mcp":
+		switch {
+		case len(pos) == 0:
+			cmd.Action = "serve"
+		case len(pos) == 1 && pos[0] == "install":
+			cmd.Action = "install"
+		default:
+			return nil, ExitUsage, usageError{msg: "mcp accepts only the install subcommand"}
+		}
+		if fs.Changed("config") && (cmd.Action != "install" || cmd.ConfigPath == "") {
+			return nil, ExitUsage, usageError{msg: "--config takes a path and works only with elport mcp install"}
+		}
 	case "clone":
 		cmd.HasAll = fs.Changed("all")
 		if len(pos) > 1 {

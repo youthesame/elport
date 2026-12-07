@@ -5,7 +5,7 @@ Git-like sync CLI for eLabFTW (single static Go binary, `CGO_ENABLED=0`). **Loca
 ## Non-negotiable invariants (do not weaken tests for these)
 
 - **Local is authoritative**: `push` overwrites remote only after conflict detection and never mutates the local body.
-- **Keep out-of-sync data out of the body**: comments, steps, and revision bodies print to the terminal only.
+- **Keep out-of-sync data out of the body**: comments, steps, and revision bodies are never mixed into a synced Document body; they surface only on the terminal or in read-only `elport mcp` tool output.
 - **Remote content never authorizes local uploads**: remote-linked paths are skipped unless explicitly listed under `attachments:`; dot-prefixed hidden paths are never uploaded.
 - **No parsing inside code fences, inline code, or HTML comments**; `pull` never writes outside the document directory.
 - **Reuse attachments only by matching server SHA-256**; `push` never deletes attachments.

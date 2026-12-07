@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -289,130 +288,29 @@ func nameWhatIsAside(remote *Remote, remoteDoc map[string]any, uploads []transcl
 	}
 }
 
-func listLinks(remoteDoc map[string]any, stderr io.Writer) {
+func readable(ctx context.Context, remote *Remote, remoteDoc map[string]any, stderr io.Writer) (*ReadableEntity, error) {
+	r, err := Inspect(ctx, remote, remoteDoc)
+	if err != nil {
+		return nil, err
+	}
 	if stderr == nil {
-		return
+		return r, nil
 	}
-	for _, dir := range []struct {
-		label  string
-		prefix string
-	}{
-		{"links to", ""},
-		{"linked from", "related_"},
-	} {
-		for _, entity := range []string{"experiments", "items"} {
-			list, ok := remoteDoc[dir.prefix+entity+"_links"].([]any)
-			if !ok {
-				continue
-			}
-			for _, raw := range list {
-				link, ok := raw.(map[string]any)
-				if !ok {
-					continue
-				}
-				_, _ = fmt.Fprintf(stderr, "%s %s/%s: %s\n", dir.label, entity, strField(link, "entityid"), strField(link, "title"))
-			}
-		}
+	nameWhatIsAside(remote, remoteDoc, r.uploads, stderr)
+	for _, link := range r.Links {
+		_, _ = fmt.Fprintf(stderr, "%s %s/%s: %s\n", link.Direction, link.Entity, link.ID, link.Title)
 	}
-}
-
-type stepEntry struct {
-	hasOrder bool
-	order    int
-	index    int
-	finished bool
-	body     string
-}
-
-func parseStepOrdering(raw any) (int, bool) {
-	switch x := raw.(type) {
-	case int:
-		return x, true
-	case int64:
-		return int(x), true
-	case float64:
-		return int(x), true
-	case string:
-		s := strings.TrimSpace(x)
-		if s == "" {
-			return 0, false
-		}
-		n, err := strconv.Atoi(s)
-		if err == nil {
-			return n, true
-		}
-	default:
-		if num, ok := raw.(interface{ Int64() (int64, error) }); ok {
-			if n, err := num.Int64(); err == nil {
-				return int(n), true
-			}
-		}
-	}
-	return 0, false
-}
-
-func listSteps(remoteDoc map[string]any, stderr io.Writer) {
-	if stderr == nil {
-		return
-	}
-	rawSteps, ok := remoteDoc["steps"].([]any)
-	if !ok {
-		return
-	}
-	var entries []stepEntry
-	for idx, raw := range rawSteps {
-		step, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		text := strings.Join(strings.Fields(strField(step, "body")), " ")
-		if text == "" {
-			continue
-		}
-		ord, hasOrd := parseStepOrdering(step["ordering"])
-		entries = append(entries, stepEntry{
-			hasOrder: hasOrd,
-			order:    ord,
-			index:    idx,
-			finished: truthyField(step, "finished"),
-			body:     text,
-		})
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].hasOrder != entries[j].hasOrder {
-			return entries[i].hasOrder
-		}
-		if entries[i].hasOrder && entries[i].order != entries[j].order {
-			return entries[i].order < entries[j].order
-		}
-		return entries[i].index < entries[j].index
-	})
-	for _, s := range entries {
+	for _, s := range r.Steps {
 		mark := " "
-		if s.finished {
+		if s.Finished {
 			mark = "x"
 		}
-		_, _ = fmt.Fprintf(stderr, "step [%s] %s\n", mark, s.body)
+		_, _ = fmt.Fprintf(stderr, "step [%s] %s\n", mark, s.Body)
 	}
-}
-
-func readable(ctx context.Context, remote *Remote, remoteDoc map[string]any, stderr io.Writer) (string, []transclude.Upload, []transclude.Upload, error) {
-	body := strField(remoteDoc, "body")
-	if IsHTML(remoteDoc) {
-		body = transclude.ReadableHTML(body)
+	for _, name := range r.Unmatched {
+		_, _ = fmt.Fprintf(stderr, unmatchedWarning, name)
 	}
-	body = transclude.AbsoluteLinks(body, remote.BaseURL)
-	uploads, err := remote.Uploads(ctx, remoteDoc)
-	if err != nil {
-		return "", nil, nil, err
-	}
-	nameWhatIsAside(remote, remoteDoc, uploads, stderr)
-	listLinks(remoteDoc, stderr)
-	listSteps(remoteDoc, stderr)
-	WarnUnmatchedAttachments(body, uploads, remote.BaseURL, stderr)
-	attachments := ReversibleUploads(uploads)
-	source, used := transclude.Reverse(body, attachments, remote.BaseURL)
-	return source, used, attachments, nil
+	return r, nil
 }
 
 func Snapshot(ctx context.Context, api API, entity string, eid int, directory, baseURL string, stderr io.Writer) ([]string, error) {
@@ -428,10 +326,11 @@ func Snapshot(ctx context.Context, api API, entity string, eid int, directory, b
 	if err != nil {
 		return nil, err
 	}
-	source, _, attachments, err := readable(ctx, remote, remoteDoc, stderr)
+	r, err := readable(ctx, remote, remoteDoc, stderr)
 	if err != nil {
 		return nil, err
 	}
+	source, attachments := r.Body, r.Attachments
 	for _, u := range attachments {
 		if transclude.Fold(transclude.UploadName(u)) == "report.md" {
 			return nil, errors.New("an attachment is named report.md, like the body")
@@ -497,15 +396,15 @@ func View(ctx context.Context, api API, entity string, eid int, baseURL, outputD
 	if err != nil {
 		return err
 	}
-	source, used, _, err := readable(ctx, remote, remoteDoc, stderr)
+	r, err := readable(ctx, remote, remoteDoc, stderr)
 	if err != nil {
 		return err
 	}
-	if _, err := io.WriteString(stdout, source); err != nil {
+	if _, err := io.WriteString(stdout, r.Body); err != nil {
 		return err
 	}
 	nameSet := map[string]bool{}
-	for _, u := range used {
+	for _, u := range r.Used {
 		nameSet[transclude.UploadName(u)] = true
 	}
 	if len(nameSet) > 0 && stderr != nil {
@@ -514,17 +413,47 @@ func View(ctx context.Context, api API, entity string, eid int, baseURL, outputD
 	return nil
 }
 
-func ViewAttachment(ctx context.Context, api API, entity string, eid int, name string, stdout io.Writer) error {
+func reversibleAttachments(ctx context.Context, api API, entity string, eid int) (*Remote, []transclude.Upload, error) {
 	validID, err := frontmatter.ValidateID(eid)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	remote := &Remote{API: api, Entity: entity, ID: validID}
 	uploads, err := remote.Uploads(ctx, nil)
 	if err != nil {
+		return nil, nil, err
+	}
+	return remote, ReversibleUploads(uploads), nil
+}
+
+func DownloadVerified(ctx context.Context, remote *Remote, u transclude.Upload) ([]byte, error) {
+	data, err := remote.Download(ctx, u.ID)
+	if err != nil {
+		return nil, err
+	}
+	if want := RemoteSHA256(u); want != "" {
+		sum := sha256.Sum256(data)
+		if got := hex.EncodeToString(sum[:]); got != want {
+			return nil, fmt.Errorf("attachment %s failed SHA-256 verification (server %s, downloaded %s)", transclude.UploadName(u), want, got)
+		}
+	}
+	return data, nil
+}
+
+func writeAttachment(ctx context.Context, remote *Remote, u transclude.Upload, stdout io.Writer) error {
+	data, err := DownloadVerified(ctx, remote, u)
+	if err != nil {
 		return err
 	}
-	attachments := ReversibleUploads(uploads)
+	_, err = stdout.Write(data)
+	return err
+}
+
+func ViewAttachment(ctx context.Context, api API, entity string, eid int, name string, stdout io.Writer) error {
+	remote, attachments, err := reversibleAttachments(ctx, api, entity, eid)
+	if err != nil {
+		return err
+	}
 	idx := slices.IndexFunc(attachments, func(u transclude.Upload) bool {
 		return transclude.Fold(transclude.UploadName(u)) == transclude.Fold(name)
 	})
@@ -534,22 +463,29 @@ func ViewAttachment(ctx context.Context, api API, entity string, eid int, name s
 			names = append(names, transclude.UploadName(u))
 		}
 		if len(names) == 0 {
-			return fmt.Errorf("no attachment named %q on %s/%d (it has no attachments)", name, entity, validID)
+			return fmt.Errorf("no attachment named %q on %s/%d (it has no attachments)", name, entity, remote.ID)
 		}
 		sort.Strings(names)
-		return fmt.Errorf("no attachment named %q on %s/%d; available: %s", name, entity, validID, strings.Join(names, ", "))
+		return fmt.Errorf("no attachment named %q on %s/%d; available: %s", name, entity, remote.ID, strings.Join(names, ", "))
 	}
-	u := attachments[idx]
-	data, err := remote.Download(ctx, u.ID)
+	return writeAttachment(ctx, remote, attachments[idx], stdout)
+}
+
+func ViewAttachmentByID(ctx context.Context, api API, entity string, eid, uploadID int, stdout io.Writer) error {
+	remote, attachments, err := reversibleAttachments(ctx, api, entity, eid)
 	if err != nil {
 		return err
 	}
-	if want := RemoteSHA256(u); want != "" {
-		sum := sha256.Sum256(data)
-		if got := hex.EncodeToString(sum[:]); got != want {
-			return fmt.Errorf("attachment %s failed SHA-256 verification (server %s, downloaded %s)", transclude.UploadName(u), want, got)
+	idx := slices.IndexFunc(attachments, func(u transclude.Upload) bool { return u.ID == uploadID })
+	if idx < 0 {
+		if len(attachments) == 0 {
+			return fmt.Errorf("no attachment #%d on %s/%d (it has no attachments)", uploadID, entity, remote.ID)
 		}
+		avail := make([]string, 0, len(attachments))
+		for _, u := range attachments {
+			avail = append(avail, fmt.Sprintf("#%d %s", u.ID, transclude.UploadName(u)))
+		}
+		return fmt.Errorf("no attachment #%d on %s/%d; available: %s", uploadID, entity, remote.ID, strings.Join(avail, ", "))
 	}
-	_, err = stdout.Write(data)
-	return err
+	return writeAttachment(ctx, remote, attachments[idx], stdout)
 }

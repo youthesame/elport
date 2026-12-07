@@ -27,6 +27,8 @@ var Scopes = map[string]int{
 	"all":  3,
 }
 
+var Orders = []string{"cat", "comment", "customid", "date", "id", "lastchange", "rating", "status", "title", "user"}
+
 var OrderColumns = map[string]string{
 	"lastchange": "modified_at",
 	"comment":    "recent_comment",

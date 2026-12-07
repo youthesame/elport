@@ -35,7 +35,7 @@ func helperReplaceSelf(newBin string) error {
 	if err != nil {
 		return err
 	}
-	return replaceExecutable(self, data, true, os.Rename)
+	return replaceExecutable(self, data, true, os.Rename, os.Remove)
 }
 
 func copyFile(t *testing.T, src, dst string) {
@@ -106,9 +106,19 @@ func TestWindowsReplacesRunningExecutable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	olds := 0
 	for _, e := range entries {
 		if strings.Contains(e.Name(), ".new-") {
 			t.Fatalf("staged temp file left behind: %s", e.Name())
 		}
+		if e.Name() == ".elport.exe.old" {
+			t.Fatalf("stale fixed-name old binary not cleaned up")
+		}
+		if strings.HasPrefix(e.Name(), ".elport.exe.old-") {
+			olds++
+		}
+	}
+	if olds > 1 {
+		t.Fatalf("earlier unlocked old binaries must be cleaned up, found %d", olds)
 	}
 }

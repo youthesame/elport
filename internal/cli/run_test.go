@@ -93,9 +93,25 @@ func TestRunLoginProfileWhoamiListActivityLogout(t *testing.T) {
 	}
 
 	var out, errBuf bytes.Buffer
-	stdin := strings.NewReader(srv.URL + "\n12-secret-key\n")
+	stdin := strings.NewReader(srv.URL + "\nwrong-key\n")
+	if code := cli.RunWithEnv(context.Background(), []string{"login", "lab"}, stdin, &out, &errBuf, env); code != cli.ExitError {
+		t.Fatalf("login with a rejected api_key must fail: code=%d", code)
+	}
+	if !strings.Contains(errBuf.String(), srv.URL+"/ucp.php?tab=3") || !strings.Contains(errBuf.String(), "API 401") {
+		t.Fatalf("login must point at the API key page and report the failed check: %q", errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(home, ".config", "elport", "config.toml")); !os.IsNotExist(err) || len(kr.items) != 0 {
+		t.Fatalf("failed login must not persist anything: %v %v", err, kr.items)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	stdin = strings.NewReader(srv.URL + "/\n12-secret-key\n")
 	if code := cli.RunWithEnv(context.Background(), []string{"login", "lab"}, stdin, &out, &errBuf, env); code != cli.ExitOK {
 		t.Fatalf("login failed: code=%d stderr=%q", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), srv.URL+"/ucp.php?tab=3") || strings.Contains(out.String()+errBuf.String(), "12-secret-key") {
+		t.Fatalf("unexpected login output: stdout=%q stderr=%q", out.String(), errBuf.String())
 	}
 
 	out.Reset()
@@ -194,6 +210,8 @@ func TestRunViewCommentsStatusDiffAndFetchEndToEnd(t *testing.T) {
 			w.WriteHeader(http.StatusCreated)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/info":
 			_, _ = w.Write([]byte(`{"elabftw_version":"6.0.9"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/users/me":
+			_, _ = w.Write([]byte(`{"userid":7,"fullname":"Ada"}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -327,6 +345,9 @@ func TestRunBatchPushSharesMeCacheAcrossDocuments(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	if code := cli.RunWithEnv(context.Background(), []string{"login", "lab"}, strings.NewReader(srv.URL+"\n1-key\n"), &out, &errBuf, env); code != cli.ExitOK {
 		t.Fatalf("login failed: code=%d stderr=%q", code, errBuf.String())
+	}
+	if got := meCalls.Swap(0); got != 1 {
+		t.Fatalf("login must verify the api_key with one /users/me call, got %d", got)
 	}
 
 	for _, doc := range []struct {

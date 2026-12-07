@@ -42,6 +42,22 @@ type Env struct {
 	TermWidth  int
 	Now        func() time.Time
 	SelfUpdate func(*selfupdate.Options)
+	Executable func() (string, error)
+	GOOS       string
+}
+
+func (e Env) executable() (string, error) {
+	if e.Executable != nil {
+		return e.Executable()
+	}
+	return os.Executable()
+}
+
+func (e Env) goos() string {
+	if e.GOOS != "" {
+		return e.GOOS
+	}
+	return runtime.GOOS
 }
 
 func (e Env) workDir() (string, error) {
@@ -190,22 +206,33 @@ func readPromptSecret(ctx context.Context, stdin io.Reader, reader *bufio.Reader
 }
 
 func runLogin(ctx context.Context, cmd *Command, stdin io.Reader, stdout, stderr io.Writer, env Env) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if stdin == nil {
 		return errors.New("stdin unavailable for interactive login")
 	}
-	reader := bufio.NewReader(stdin)
+	return interactiveLogin(ctx, cmd.ProfileName, stdin, bufio.NewReader(stdin), stdout, stderr, env, false)
+}
+
+func interactiveLogin(ctx context.Context, profile string, stdin io.Reader, reader *bufio.Reader, stdout, stderr io.Writer, env Env, forMCP bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	_, _ = io.WriteString(stdout, "base_url: ")
 	line, err := readLineCtx(ctx, reader)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
-	baseURL := strings.TrimSpace(line)
+	baseURL := strings.TrimRight(strings.TrimSpace(line), "/")
 	if baseURL == "" {
 		return errors.New("base_url is required")
 	}
+	if err := config.RequireHTTPS(baseURL); err != nil {
+		return err
+	}
+	hint := fmt.Sprintf("create an API key at %s/ucp.php?tab=3 (Settings -> API keys)", baseURL)
+	if forMCP {
+		hint += "; a read-only key is enough for elport mcp"
+	}
+	_, _ = fmt.Fprintln(stderr, hint)
 	secret, err := readPromptSecret(ctx, stdin, reader, stderr)
 	if err != nil {
 		return err
@@ -216,7 +243,15 @@ func runLogin(ctx context.Context, cmd *Command, stdin io.Reader, stdout, stderr
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return config.Login(cmd.ProfileName, baseURL, config.NewAPIKey(secret), env.keyring(), stderr)
+	key := config.NewAPIKey(secret)
+	c, err := client.New(baseURL, key, config.UserVerifySSL(profile), env.clientOptions(true)...)
+	if err != nil {
+		return err
+	}
+	if _, err := c.Me(ctx); err != nil {
+		return fmt.Errorf("could not verify the api_key (GET users/me): %w; nothing was saved", err)
+	}
+	return config.Login(profile, baseURL, key, env.keyring(), stderr)
 }
 
 func runLogout(cmd *Command, stdout io.Writer, env Env) error {
@@ -614,7 +649,7 @@ func writeJSON(w io.Writer, v any) error {
 }
 
 func runView(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env) error {
-	if cmd.Attachment != "" && env.isTerminal(stdout) {
+	if (cmd.Attachment != "" || cmd.AttachmentID > 0) && env.isTerminal(stdout) {
 		return errors.New("refusing to write attachment to a terminal; redirect to a file (> file) or pipe it")
 	}
 	defaultEntity, c, err := browseTarget(cmd, stderr, env)
@@ -634,6 +669,8 @@ func runView(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env En
 		return writeJSON(stdout, raw)
 	case cmd.Attachment != "":
 		return sync.ViewAttachment(ctx, c, entity, eid, cmd.Attachment, stdout)
+	case cmd.AttachmentID > 0:
+		return sync.ViewAttachmentByID(ctx, c, entity, eid, cmd.AttachmentID, stdout)
 	}
 	return sync.View(ctx, c, entity, eid, c.Root(), cmd.Output, stdout, stderr)
 }
@@ -1266,6 +1303,12 @@ func RunWithEnv(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return runClone(ctx, cmd, stdout, stderr, env)
 	case "self-update":
 		runErr = runSelfUpdate(ctx, cmd, stdin, stdout, env)
+	case "mcp":
+		if cmd.Action == "install" {
+			runErr = runMCPInstall(ctx, cmd, stdin, stdout, stderr, env)
+		} else {
+			runErr = runMCP(ctx, cmd, stdin, stdout, stderr, env)
+		}
 	default:
 		runErr = fmt.Errorf("%s: not yet implemented in Go build", cmd.Name)
 	}

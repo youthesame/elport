@@ -222,9 +222,10 @@ func Run(ctx context.Context, opts Options, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", asset, err)
 	}
-	if err := replaceExecutable(inst.Path, bin, opts.GOOS == "windows", os.Rename); err != nil {
+	if err := replaceExecutable(inst.Path, bin, opts.GOOS == "windows", os.Rename, os.Remove); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(stdout, "%sd %s: %s -> %s\n", verb, inst.Path, from, tag)
+	_, _ = fmt.Fprintln(stdout, "restart any running MCP client (such as Claude Desktop) so elport mcp uses the new binary")
 	return nil
 }

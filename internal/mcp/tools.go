@@ -1,0 +1,250 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/youthesame/elport/internal/browse"
+	elsync "github.com/youthesame/elport/internal/sync"
+)
+
+const (
+	defaultListLimit = 25
+	maxListLimit     = 100
+)
+
+const listDescription = "List eLabFTW Entities (experiments or items), newest first by default. " +
+	"scope: self = your own Entities (default, like `elport list`), team = everyone in your active team, all = everything you can read. " +
+	"query uses the eLabFTW search syntax, for example author:\"Name\" or category:\"Title\"; tags must all match. " +
+	"Returns one line per Entity with its Entity URL; pass that Entity URL to view_entity, get_attachment, or revisions."
+
+const viewDescription = "Read one eLabFTW Entity: metadata, Entity URL, readable body (Markdown or cleaned HTML), steps, linked Entities, comments, " +
+	"and an Attachment manifest with upload_id values. Images referenced in the body are inlined (up to 6 images, 700 KiB in total); " +
+	"use get_attachment for any other Attachment."
+
+const attachmentDescription = "Get one Attachment of an Entity by upload_id (from view_entity) or by name. " +
+	"Images up to 700 KiB come back as images and UTF-8 text up to 2 MiB as text (long text is truncated at 128 KiB). " +
+	"Other Attachments come back as an elport command to save them locally."
+
+const revisionsDescription = "List the body revisions of an Entity (revision_id, created_at, author), or return one stored revision body verbatim when revision_id is given."
+
+type listInput struct {
+	Entity string   `json:"entity"`
+	Scope  string   `json:"scope"`
+	Query  string   `json:"query"`
+	Tags   []string `json:"tags"`
+	Order  string   `json:"order"`
+	Sort   string   `json:"sort"`
+	Limit  int      `json:"limit"`
+	Offset int      `json:"offset"`
+}
+
+func listSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"entity": map[string]any{"type": "string", "enum": []string{"experiments", "items"}, "description": "Entity type (default: experiments)."},
+			"scope":  map[string]any{"type": "string", "enum": []string{"self", "team", "all"}, "description": "self (default) = your own Entities; team = your active team; all = everything you can read."},
+			"query":  map[string]any{"type": "string", "description": "Search text in eLabFTW search syntax."},
+			"tags":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Only Entities carrying every one of these tags."},
+			"order":  map[string]any{"type": "string", "enum": browse.Orders, "description": "Sort field (default: date)."},
+			"sort":   map[string]any{"type": "string", "enum": []string{"asc", "desc"}, "description": "Sort direction (default: desc)."},
+			"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": maxListLimit, "description": "Maximum rows (default 25, at most 100)."},
+			"offset": map[string]any{"type": "integer", "minimum": 0, "description": "Rows to skip, for paging."},
+		},
+		"additionalProperties": false,
+	}
+}
+
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func field(row map[string]any, key string) string {
+	v, ok := row[key]
+	if !ok || v == nil {
+		return ""
+	}
+	switch x := v.(type) {
+	case string:
+		return x
+	case json.Number:
+		return x.String()
+	default:
+		return fmt.Sprint(x)
+	}
+}
+
+func truthy(row map[string]any, key string) bool {
+	switch field(row, key) {
+	case "1", "true":
+		return true
+	}
+	return false
+}
+
+func rowTags(row map[string]any) []string {
+	var out []string
+	if decoded, ok := row["tags_decoded"].([]any); ok && len(decoded) > 0 {
+		for _, item := range decoded {
+			if m, ok := item.(map[string]any); ok {
+				if t := oneLine(field(m, "tag")); t != "" {
+					out = append(out, t)
+				}
+			}
+		}
+		return out
+	}
+	for _, part := range strings.FieldsFunc(field(row, "tags"), func(r rune) bool { return r == '|' || r == ',' }) {
+		if t := oneLine(part); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (s *server) listEntities(ctx context.Context, sess *session, in listInput) (*sdk.CallToolResult, error) {
+	entity := in.Entity
+	if entity == "" {
+		entity = "experiments"
+	}
+	if entity != "experiments" && entity != "items" {
+		return nil, errors.New("entity must be one of: experiments, items")
+	}
+	scope := in.Scope
+	if scope == "" {
+		scope = "self"
+	}
+	scopeID, ok := browse.Scopes[scope]
+	if !ok {
+		return nil, errors.New("scope must be one of: self, team, all")
+	}
+	limit := in.Limit
+	if limit == 0 {
+		limit = defaultListLimit
+	}
+	if limit < 1 || limit > maxListLimit {
+		return nil, fmt.Errorf("limit must be between 1 and %d", maxListLimit)
+	}
+	if in.Offset < 0 {
+		return nil, errors.New("offset must not be negative")
+	}
+	params := url.Values{}
+	params.Set("scope", strconv.Itoa(scopeID))
+	params.Set("limit", strconv.Itoa(limit))
+	params.Set("offset", strconv.Itoa(in.Offset))
+	if in.Query != "" {
+		params.Set("q", in.Query)
+	}
+	if in.Order != "" {
+		params.Set("order", in.Order)
+	}
+	if in.Sort != "" {
+		params.Set("sort", in.Sort)
+	}
+	for _, tag := range in.Tags {
+		params.Add("tags[]", tag)
+	}
+	rows, err := sess.client.Search(ctx, entity, params)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return text(fmt.Sprintf("No %s found (scope %s, offset %d).", entity, scope, in.Offset)), nil
+	}
+	dateCol := browse.OrderColumns[in.Order]
+	if dateCol == "" {
+		dateCol = "date"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d %s (scope %s, offset %d):\n", len(rows), entity, scope, in.Offset)
+	for _, row := range rows {
+		idStr := field(row, "id")
+		parts := []string{"#" + idStr}
+		if eid, perr := strconv.Atoi(idStr); perr == nil && eid > 0 {
+			parts = append(parts, elsync.EntityURL(sess.client.Root(), entity, eid))
+		}
+		if when := field(row, dateCol); when != "" {
+			parts = append(parts, dateCol+" "+when)
+		}
+		parts = append(parts, oneLine(field(row, "title")))
+		if who := oneLine(field(row, "fullname")); who != "" {
+			parts = append(parts, who)
+		}
+		if cat := oneLine(field(row, "category_title")); cat != "" {
+			parts = append(parts, "category: "+cat)
+		}
+		if st := oneLine(field(row, "status_title")); st != "" {
+			parts = append(parts, "status: "+st)
+		}
+		if tags := rowTags(row); len(tags) > 0 {
+			parts = append(parts, "tags: "+strings.Join(tags, ", "))
+		}
+		if truthy(row, "locked") {
+			parts = append(parts, "locked")
+		}
+		fmt.Fprintf(&b, "- %s\n", strings.Join(parts, " · "))
+	}
+	if len(rows) >= limit {
+		fmt.Fprintf(&b, "More may exist: call list_entities again with offset %d.\n", in.Offset+limit)
+	}
+	return text(b.String()), nil
+}
+
+type revisionsInput struct {
+	ID         entityRef `json:"id"`
+	Entity     string    `json:"entity"`
+	RevisionID int       `json:"revision_id"`
+}
+
+func (s *server) revisions(ctx context.Context, sess *session, in revisionsInput) (*sdk.CallToolResult, error) {
+	entity, eid, err := sess.target(in.ID, in.Entity)
+	if err != nil {
+		return nil, err
+	}
+	if in.RevisionID < 0 {
+		return nil, errors.New("revision_id must not be negative")
+	}
+	if in.RevisionID > 0 {
+		rev, err := sess.client.Revision(ctx, entity, eid, in.RevisionID)
+		if err != nil {
+			return nil, err
+		}
+		body, exists := rev["body"]
+		if !exists {
+			return nil, errors.New("revision response missing body")
+		}
+		var str string
+		switch v := body.(type) {
+		case nil:
+		case string:
+			str = v
+		default:
+			return nil, errors.New("revision response has non-string body")
+		}
+		if str == "" {
+			return text(fmt.Sprintf("Revision %d of %s/%d has an empty body.", in.RevisionID, entity, eid)), nil
+		}
+		return text(str), nil
+	}
+	revs, err := sess.client.Revisions(ctx, entity, eid)
+	if err != nil {
+		return nil, err
+	}
+	if len(revs) == 0 {
+		return text(fmt.Sprintf("%s/%d has no revisions.", entity, eid)), nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d revision(s) of %s/%d (pass revision_id to read one body):\n", len(revs), entity, eid)
+	for _, r := range revs {
+		fmt.Fprintf(&b, "- revision_id %s · %s · %s\n", field(r, "id"), field(r, "created_at"), oneLine(field(r, "fullname")))
+	}
+	return text(b.String()), nil
+}

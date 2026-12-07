@@ -141,7 +141,7 @@ func (r *ReleaseClient) Download(ctx context.Context, tag, assetName string, max
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("download %s: HTTP %d", redactURL(resp.Request.URL), resp.StatusCode)
 	}
-	data, err := readAllWithIdleTimeout(reqCtx, io.LimitReader(resp.Body, maxBytes+1), r.idle, cancel)
+	data, err := readAllWithIdleTimeout(reqCtx, io.LimitReader(resp.Body, maxBytes+1), r.idle, cancel, 0)
 	if err != nil {
 		return nil, releaseConnError(err)
 	}
