@@ -139,7 +139,7 @@ On `push`, elport uploads every referenced local file and rewrites paths to eLab
 elport mcp install
 ```
 
-Logs in, configures Claude Desktop automatically, and prints setup for other MCP clients. Ask your AI in plain language to search team entities, read an experiment with its figures and comments, inspect CSV attachments, or compare revisions. The built-in `elport mcp` server is strictly read-only, so it can never overwrite or delete remote data.
+Logs in, configures Claude Desktop, and prints setup for other MCP clients. Ask in plain language to search entities or read experiments with their figures, comments, and CSVs (`elport mcp` is strictly read-only).
 
 ### Write and sync with CLI + Skill (Claude Code, Codex, Antigravity, ...)
 
@@ -147,7 +147,7 @@ Logs in, configures Claude Desktop automatically, and prints setup for other MCP
 npx skills add youthesame/elport
 ```
 
-When an eLabFTW task comes up, the agent runs `elport help agents` on demand to read the guide matching your installed binary, letting it read entities, draft local Markdown documents and figures, and sync them with `elport push`. You can also copy [skills/elport/SKILL.md](skills/elport/SKILL.md) to `~/.agents/skills/elport/` manually, or simply tell the agent in chat or `AGENTS.md` to run `elport help agents` first.
+Installs [skills/elport/SKILL.md](skills/elport/SKILL.md) so the agent runs `elport help agents` on demand to read entities, draft local Markdown documents and figures, and `elport push`. Without the skill, tell the agent in chat or `AGENTS.md` to run `elport help agents` first.
 
 - **Read-only mode**: set `ELPORT_READ_ONLY=1` or `read_only = true` in config to block `new`, `comment`, and live `push` locally.
 - **Clean output**: `--json`, `revisions --rev`, and `view --attachment` write raw bytes when piped, while terminal output escapes control characters.

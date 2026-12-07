@@ -139,7 +139,7 @@ Raw data: [raw.csv](data/raw.csv)
 elport mcp install
 ```
 
-ログインから Claude Desktop の自動設定、他クライアント向け設定の表示までまとめて行います。「チームの最近の CRISPR 実験をまとめて」「ID 42 の図とコメント、添付 CSV を見て考察して」のように、AI から直接ラボのエンティティを検索・閲覧できます。内蔵の `elport mcp` は読み取り専用のため、リモートを誤って書き換えたり削除したりすることはありません。
+ログイン・Claude Desktop 設定・他クライアント用設定の表示をまとめて行います。「最近の CRISPR 実験をまとめて」「ID 42 の図・コメント・CSV を見て考察して」のように自然言語で参照できます（`elport mcp` は読み取り専用）。
 
 ### CLI + Skill で執筆・同期する（Claude Code・Codex・Antigravity など）
 
@@ -147,7 +147,7 @@ elport mcp install
 npx skills add youthesame/elport
 ```
 
-eLabFTW に関する依頼をしたときだけ、エージェント自身が `elport help agents`（バイナリ内蔵ガイド）を読んで動くようになり、閲覧からローカル Markdown ドキュメント・図表の作成、`elport push` による同期まで任せられます。[skills/elport/SKILL.md](skills/elport/SKILL.md) を `~/.agents/skills/elport/` 等に手動配置するか、チャットや `AGENTS.md` で「最初に `elport help agents` を実行して」と伝えるだけでも使えます。
+[skills/elport/SKILL.md](skills/elport/SKILL.md) を導入し、必要なときだけエージェントに `elport help agents` を読ませて閲覧からローカル Markdown・図表の作成、`elport push` まで任せられます。Skill なしでも、チャットや `AGENTS.md` で最初に `elport help agents` を実行させるだけで使えます。
 
 - **読み取り専用モード**: `ELPORT_READ_ONLY=1` または設定の `read_only = true` で、`new`・`comment`・ドライランなしの `push` をローカル側で拒否できます。
 - **安全な出力**: パイプ時は `--json`・`revisions --rev`・`view --attachment` を生データのまま出力し、端末表示では制御文字をエスケープします。
