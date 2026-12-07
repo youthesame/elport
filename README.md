@@ -7,6 +7,7 @@ Read and search your lab's entities from the terminal, or write documents locall
 
 - **Read and search**: browse and search entities, read bodies, revisions, comments, and attachments, or save local copies.
 - **Write and sync**: one local Markdown document maps to one eLabFTW entity; `push` uploads referenced files and checks for conflicts first.
+- **AI-ready (MCP & CLI)**: inspect entities, figures, and attachments safely from Claude Desktop or other MCP clients in read-only mode, or let coding agents draft and `push` local documents.
 - **Safe by default**: never deletes remote entities or attachments, offers a local read-only mode, and sends no telemetry.
 
 ## Install
@@ -132,10 +133,22 @@ On `push`, elport uploads every referenced local file and rewrites paths to eLab
 
 ## Using with AI agents
 
-elport ships as a single static binary with no extra runtime, supporting both coding agents and desktop chat apps:
+### Read-only MCP (Claude Desktop, Cursor, VS Code, Codex, ...)
 
-- **Coding agents (CLI + Skill)**: run `elport help agents`, or install [skills/elport/SKILL.md](skills/elport/SKILL.md) so the agent always reads the guide matching your installed version.
-- **Desktop chat apps (read-only MCP)**: run `elport mcp install` to log in, configure Claude Desktop, and print setup for other MCP clients (`elport mcp` never writes to eLabFTW).
+```sh
+elport mcp install
+```
+
+Logs in, configures Claude Desktop automatically, and prints setup for other MCP clients. Ask your AI in plain language to search team entities, read an experiment with its figures and comments, inspect CSV attachments, or compare revisions. The built-in `elport mcp` server is strictly read-only, so it can never overwrite or delete remote data.
+
+### Write and sync with CLI + Skill (Claude Code, Codex, Antigravity, ...)
+
+```sh
+npx skills add youthesame/elport
+```
+
+When an eLabFTW task comes up, the agent runs `elport help agents` on demand to read the guide matching your installed binary, letting it read entities, draft local Markdown documents and figures, and sync them with `elport push`. You can also copy [skills/elport/SKILL.md](skills/elport/SKILL.md) to `~/.agents/skills/elport/` manually, or simply tell the agent in chat or `AGENTS.md` to run `elport help agents` first.
+
 - **Read-only mode**: set `ELPORT_READ_ONLY=1` or `read_only = true` in config to block `new`, `comment`, and live `push` locally.
 - **Clean output**: `--json`, `revisions --rev`, and `view --attachment` write raw bytes when piped, while terminal output escapes control characters.
 

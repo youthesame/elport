@@ -7,6 +7,7 @@
 
 - **読む・探す**: エンティティの検索や閲覧、リビジョン・コメント・添付ファイルの確認、手元への一括保存ができます。
 - **書く・同期する**: ローカルの Markdown ドキュメント 1 件が eLabFTW のエンティティ 1 件に対応し、`push` は参照ファイルを自動アップロードして競合確認後に送信します。
+- **AI 連携（MCP & CLI）**: Claude Desktop 等の MCP クライアントからエンティティや図・添付データを読み取り専用で参照でき、コーディングエージェントからはローカルドキュメントの作成・`push` まで行えます。
 - **安全に使える**: リモートのエンティティや添付ファイルを削除する機能を持たず、ローカルの読み取り専用モードを備え、テレメトリも送信しません。
 
 ## インストール
@@ -132,10 +133,22 @@ Raw data: [raw.csv](data/raw.csv)
 
 ## AI エージェントとの連携
 
-単一静的バイナリのまま追加ランタイムなしで、コーディングエージェントとチャットアプリの両方から利用できます。
+### 読み取り専用 MCP で参照する（Claude Desktop・Cursor・VS Code・Codex など）
 
-- **コーディングエージェント（CLI + Skill）**: `elport help agents` を実行するか、[skills/elport/SKILL.md](skills/elport/SKILL.md) を導入すると、インストール済みの版に一致したガイドをエージェントが参照できます。
-- **チャットアプリ（読み取り専用 MCP）**: `elport mcp install` を実行すると、ログインから Claude Desktop の自動設定、他クライアント向け設定の表示まで完了します（`elport mcp` はリモートへの書き込みを行いません）。
+```sh
+elport mcp install
+```
+
+ログインから Claude Desktop の自動設定、他クライアント向け設定の表示までまとめて行います。「チームの最近の CRISPR 実験をまとめて」「ID 42 の図とコメント、添付 CSV を見て考察して」のように、AI から直接ラボのエンティティを検索・閲覧できます。内蔵の `elport mcp` は読み取り専用のため、リモートを誤って書き換えたり削除したりすることはありません。
+
+### CLI + Skill で執筆・同期する（Claude Code・Codex・Antigravity など）
+
+```sh
+npx skills add youthesame/elport
+```
+
+eLabFTW に関する依頼をしたときだけ、エージェント自身が `elport help agents`（バイナリ内蔵ガイド）を読んで動くようになり、閲覧からローカル Markdown ドキュメント・図表の作成、`elport push` による同期まで任せられます。[skills/elport/SKILL.md](skills/elport/SKILL.md) を `~/.agents/skills/elport/` 等に手動配置するか、チャットや `AGENTS.md` で「最初に `elport help agents` を実行して」と伝えるだけでも使えます。
+
 - **読み取り専用モード**: `ELPORT_READ_ONLY=1` または設定の `read_only = true` で、`new`・`comment`・ドライランなしの `push` をローカル側で拒否できます。
 - **安全な出力**: パイプ時は `--json`・`revisions --rev`・`view --attachment` を生データのまま出力し、端末表示では制御文字をエスケープします。
 
