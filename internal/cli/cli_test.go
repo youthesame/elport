@@ -11,20 +11,20 @@ import (
 
 func TestRunHelpAndVersion(t *testing.T) {
 	var out, errBuf bytes.Buffer
-	if code := cli.Run([]string{"--version"}, nil, &out, &errBuf); code != cli.ExitOK {
-		t.Fatalf("--version exit = %d, want 0 (stderr=%q)", code, errBuf.String())
-	}
-	if !strings.HasPrefix(out.String(), "elport ") || errBuf.Len() != 0 {
-		t.Fatalf("unexpected --version output: stdout=%q stderr=%q", out.String(), errBuf.String())
-	}
-
-	out.Reset()
-	errBuf.Reset()
-	if code := cli.Run([]string{"--version", "--help"}, nil, &out, &errBuf); code != cli.ExitOK {
-		t.Fatalf("--version --help exit = %d, want 0", code)
-	}
-	if !strings.HasPrefix(out.String(), "elport ") || errBuf.Len() != 0 {
-		t.Fatalf("--version --help should print version: stdout=%q stderr=%q", out.String(), errBuf.String())
+	for _, args := range [][]string{
+		{"--version"},
+		{"-V"},
+		{"--version", "--help"},
+		{"-V", "--help"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := cli.Run(args, nil, &out, &errBuf); code != cli.ExitOK {
+			t.Fatalf("%v exit = %d, want 0 (stderr=%q)", args, code, errBuf.String())
+		}
+		if !strings.HasPrefix(out.String(), "elport ") || errBuf.Len() != 0 {
+			t.Fatalf("unexpected %v output: stdout=%q stderr=%q", args, out.String(), errBuf.String())
+		}
 	}
 
 	out.Reset()
@@ -32,7 +32,7 @@ func TestRunHelpAndVersion(t *testing.T) {
 	if code := cli.Run([]string{"--help"}, nil, &out, &errBuf); code != cli.ExitOK {
 		t.Fatalf("--help exit = %d, want 0", code)
 	}
-	for _, want := range []string{"side effects:", "exit codes:", "ELABFTW_API_KEY", "elport help agents", "  revisions   ", "comments, revisions,", "ELPORT_READ_ONLY=1"} {
+	for _, want := range []string{"-V | --version", "side effects:", "exit codes:", "ELABFTW_API_KEY", "elport help agents", "  revisions   ", "comments, revisions,", "ELPORT_READ_ONLY=1"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("root --help missing %q", want)
 		}

@@ -135,7 +135,7 @@ func versionString() string {
 }
 
 func rootHelp() string {
-	return "usage: elport [-h] [--version] <command> ...\n\n" +
+	return "usage: elport [-h] [-V | --version] <command> ...\n\n" +
 		"git-like sync CLI for eLabFTW (local is authoritative).\n" +
 		"Agents: run `elport help agents` before acting.\n\n" +
 		"commands:\n" +
@@ -242,7 +242,7 @@ func Parse(args []string, stdout io.Writer) (*Command, int, error) {
 	rootFS := newFlagSet("elport")
 	rootFS.SetInterspersed(false)
 	var showVersion bool
-	rootFS.BoolVar(&showVersion, "version", false, "show version and exit")
+	rootFS.BoolVarP(&showVersion, "version", "V", false, "show version and exit")
 
 	if err := rootFS.Parse(args); err != nil {
 		if showVersion {
