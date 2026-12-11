@@ -92,6 +92,52 @@ func TestMarkdownToHTMLPreservesMathFiguresTablesAndStrikethrough(t *testing.T) 
 	}
 }
 
+func TestMarkdownToHTMLFencedCodeBlocks(t *testing.T) {
+	cases := []struct {
+		name string
+		md   string
+		want string
+	}{
+		{
+			name: "backtick_with_language",
+			md:   "```python\nprint(1)\n```\n",
+			want: "<pre class=\"language-python\"><code>print(1)\n</code></pre>\n",
+		},
+		{
+			name: "backtick_without_language",
+			md:   "```\nplain\n```\n",
+			want: "<pre><code>plain\n</code></pre>\n",
+		},
+		{
+			name: "backtick_whitespace_only_info",
+			md:   "```   \nplain\n```\n",
+			want: "<pre><code>plain\n</code></pre>\n",
+		},
+		{
+			name: "tilde_with_language",
+			md:   "~~~bash\necho hi\n~~~\n",
+			want: "<pre class=\"language-bash\"><code>echo hi\n</code></pre>\n",
+		},
+		{
+			name: "escaped_language_extra_meta_and_code_escaping",
+			md:   "```py&quot;a&amp;b extra meta\n    if x < 1 && y > 0:\n        print(\"ok\")\n```\n",
+			want: "<pre class=\"language-py&quot;a&amp;b\"><code>    if x &lt; 1 &amp;&amp; y &gt; 0:\n        print(&quot;ok&quot;)\n</code></pre>\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := render.MarkdownToHTML(tc.md)
+			if err != nil {
+				t.Fatalf("MarkdownToHTML: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("got:\n%q\nwant:\n%q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCanonHTMLAbsorbsHarmlessNoiseAndPreservesSemanticChanges(t *testing.T) {
 
 	a := "<!-- comment --><table>\n<thead>\n<tr><th style=\"text-align: right\">A</th><th colspan=\"2\">B</th></tr>\n</thead>\n<tbody>\n<tr><td rowspan=\"2\">1</td><td>2</td></tr>\n</tbody>\n</table><p>Hello\nworld</p><img width=\"80%\" src=\"app/download.php?f=a\" alt=\"old\">"

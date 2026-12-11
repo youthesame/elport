@@ -942,7 +942,7 @@ func ReadableHTML(text string) string {
 				kBytes, vBytes, hasAttr = z.TagAttr()
 				k := strings.ToLower(string(kBytes))
 				v := string(vBytes)
-				if keptHTMLAttributes[k] && v != "" {
+				if (keptHTMLAttributes[k] || (tag == "pre" && k == "class")) && v != "" {
 					fmt.Fprintf(&kept, ` %s="%s"`, k, html.EscapeString(v))
 				}
 			}

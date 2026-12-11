@@ -18,17 +18,38 @@ import (
 	"github.com/youthesame/elport/internal/transclude"
 )
 
-type sTagStrikethroughRenderer struct{}
+type elabHTMLRenderer struct{}
 
-func (r *sTagStrikethroughRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
+func (r *elabHTMLRenderer) RegisterFuncs(reg renderer.NodeRendererFuncRegisterer) {
 	reg.Register(extast.KindStrikethrough, r.renderStrikethrough)
+	reg.Register(ast.KindFencedCodeBlock, r.renderFencedCodeBlock)
 }
 
-func (r *sTagStrikethroughRenderer) renderStrikethrough(w util.BufWriter, _ []byte, _ ast.Node, entering bool) (ast.WalkStatus, error) {
+func (r *elabHTMLRenderer) renderStrikethrough(w util.BufWriter, _ []byte, _ ast.Node, entering bool) (ast.WalkStatus, error) {
 	if entering {
 		_, _ = w.WriteString("<s>")
 	} else {
 		_, _ = w.WriteString("</s>")
+	}
+	return ast.WalkContinue, nil
+}
+
+func (r *elabHTMLRenderer) renderFencedCodeBlock(w util.BufWriter, source []byte, node ast.Node, entering bool) (ast.WalkStatus, error) {
+	n := node.(*ast.FencedCodeBlock)
+	if entering {
+		_, _ = w.WriteString("<pre")
+		if language := n.Language(source); len(language) > 0 {
+			_, _ = w.WriteString(` class="language-`)
+			gmhtml.DefaultWriter.Write(w, language)
+			_ = w.WriteByte('"')
+		}
+		_, _ = w.WriteString("><code>")
+		for i := range n.Lines().Len() {
+			line := n.Lines().At(i)
+			gmhtml.DefaultWriter.RawWrite(w, line.Value(source))
+		}
+	} else {
+		_, _ = w.WriteString("</code></pre>\n")
 	}
 	return ast.WalkContinue, nil
 }
@@ -44,7 +65,7 @@ var markdownEngine = goldmark.New(
 	goldmark.WithRendererOptions(
 		gmhtml.WithUnsafe(),
 		renderer.WithNodeRenderers(
-			util.Prioritized(&sTagStrikethroughRenderer{}, 100),
+			util.Prioritized(&elabHTMLRenderer{}, 100),
 		),
 	),
 )

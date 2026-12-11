@@ -698,6 +698,11 @@
       "name": "table",
       "input": "<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>",
       "output": "<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>"
+    },
+    {
+      "name": "pre_code_class",
+      "input": "<h2 class=\"noisy\">Code</h2><pre class=\"language-python\"><code class=\"language-python\">x &lt; y\n</code></pre>",
+      "output": "<h2>Code</h2><pre class=\"language-python\"><code>x &lt; y\n</code></pre>"
     }
   ]
 }
