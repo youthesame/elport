@@ -5,8 +5,10 @@
 > *measured, non-obvious* behaviours that elport depends on.
 
 - **Nature**: a living reference. It records **observations of the external world that is eLabFTW**. Re-acquiring
-  these facts requires hitting a live server (expensive), so they are kept as settled findings. **Update it only
-  when the demo's version changes** (all live checks run on demo.elabftw.net only; no other instance is used).
+  these facts requires hitting a live server, so they are kept as settled findings. **Update it only when the
+  pinned contract image changes**: all live checks now run on the ephemeral local container on `127.0.0.1`
+  (`testdata/contract/elab-container.sh`, see § Local contract container); no external instance is used. The "measured
+  demo X.Y.Z" notes below are historical attributions to demo.elabftw.net, kept as recorded.
 - **What it is not**: not elport's own design rationale (preserved in [DESIGN.md on the `python` branch](https://github.com/youthesame/elport/blob/python/docs/DESIGN.md)); not the behavioral contract
   (that is the **tests**). It holds only "how eLabFTW actually behaves."
 - **Observation environment**: unless noted, "measured" means confirmed on **demo.elabftw.net 5.6.12
@@ -334,9 +336,9 @@ Normalization details (measured 2026-08-07/08, demo 5.6.12, `content_type:2`):
   implement the read-only revision aid (not needed for MVP core behavior).
 - **Tag deletion API**: MVP is add-only. If you later delete, confirm feasibility of `DELETE .../tags/{id}` etc.
 
-**Note**: demo tracks recent versions and can be bumped on reset. Version-dependent behavior is confirmed on demo
-only; it is not verified on the real instance, which is never used for checks. Re-measure on the demo when its
-version changes.
+**Note**: version-dependent behavior is confirmed on the pinned local contract container (historically on the
+public demo); it is not verified on the real instance, which is never used for checks. Re-measure when the pinned
+image in `testdata/contract/images.env` changes.
 
 ---
 
@@ -348,8 +350,23 @@ version changes.
 - Math in Markdown: <https://github.com/elabftw/elabftw/issues/892>
 - changelog: <https://doc.elabftw.net/changelog.html>
 
-## Public demo for compatibility checks
+## Local contract container
 
-- **URL**: <https://demo.elabftw.net/> (login `https://demo.elabftw.net/login.php`). A **public, periodically-reset,
-  disposable** environment. Useful for confirming API shape (endpoints, returned fields, round-trip behavior).
-- Issue an API key via the Web UI (Settings → API keys). Since the demo is disposable, it is not a real secret.
+- `testdata/contract/elab-container.sh up | down | run <cmd...>` boots a throwaway eLabFTW 6.0.9 + MySQL 8.4 (pinned
+  OCI digests in `testdata/contract/images.env`) on Apple `container` (macOS) or `docker compose` (Linux, CI), bound to
+  `https://127.0.0.1:${ELAB_PORT:-3149}` only. It serves HTTPS with an ephemeral self-signed certificate for
+  `IP:127.0.0.1`, so elport keeps `https://` and the default `verify_ssl = true`.
+- `run` seeds `testdata/contract/seed.yml` (team "Contract Lab", users `owner` and `peer` with fixed test-only API
+  keys, categories `Synthesis`/`Analysis`, statuses `Running`/`Completed`), exports `ELPORT_CONTRACT_URL`,
+  `ELPORT_CONTRACT_OWNER_KEY`, `ELPORT_CONTRACT_PEER_KEY`, and `SSL_CERT_FILE`, runs the command, and always tears
+  everything down (containers, network, certificate):
+
+  ```sh
+  testdata/contract/elab-container.sh run go test -v -race -count=1 -run TestLiveContract ./internal/cli
+  ```
+
+- `TestLiveContract` (`internal/cli/contract_live_test.go`) skips without `ELPORT_CONTRACT_URL` and refuses any URL
+  other than `https://127.0.0.1:<port>`. It pins the upstream traps elport relies on (fresh `POST` defaults, owner
+  `PATCH` on a locked entity) and runs real `elport` workflows end to end (locks, catalogs, attachments, clone/pull,
+  `format: html` publish through `Filter::body()`, conflicts).
+- Never point live checks at, or write to, any external instance (the public demo included).

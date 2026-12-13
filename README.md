@@ -213,7 +213,7 @@ Detailed references ship inside the binary so they always match your installed v
 Repository docs:
 
 - [docs/ELABFTW-API.md](docs/ELABFTW-API.md): measured eLabFTW REST API behavior
-- [AGENTS.md](AGENTS.md): invariants, architecture rules, and checks (`go vet ./... && go test -race ./...`; live checks only on <https://demo.elabftw.net>)
+- [AGENTS.md](AGENTS.md): invariants, architecture rules, and checks (`go vet ./... && go test -race ./...`; live checks only on the ephemeral `127.0.0.1` container from `testdata/contract/elab-container.sh`)
 - [`python` branch](https://github.com/youthesame/elport/tree/python): legacy Python `v0.1.x` line and historical ADRs
 
 ## Acknowledgments
