@@ -59,8 +59,8 @@ jobs:
       - name: arch & guardrails
         run: go test -v -run TestArch .
 
-      - name: Quint ITF vector replay
-        run: go test -v -run TestQuintITFTracesReplayAgainstGoSync ./internal/sync
+      - name: Lean trace vector replay
+        run: go test -v -run TestLeanTracesReplayAgainstGoSync ./internal/sync
 
       - name: go test (race)
         if: runner.os != 'Windows'
@@ -76,6 +76,37 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: go build ./cmd/elport
+
+  lean:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.elan
+          key: ${{ runner.os }}-elan-${{ hashFiles('spec/lean/lean-toolchain') }}
+
+      - name: install elan
+        run: |
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --no-modify-path --default-toolchain "$(cat spec/lean/lean-toolchain)"
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: lake build (kernel, proofs, oracle)
+        run: (cd spec/lean && lake build)
+
+      - name: Lean oracle differential and trace replay
+        env:
+          ELPORT_REQUIRE_LEAN_ORACLE: "1"
+        run: go test -v -race -count=1 -run TestLean ./internal/sync
 
   contract:
     runs-on: ubuntu-latest

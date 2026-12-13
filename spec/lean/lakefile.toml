@@ -1,0 +1,13 @@
+name = "elport"
+defaultTargets = ["Elport", "oracle"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "Elport"
+roots = ["Elport", "Oracle"]
+
+[[lean_exe]]
+name = "oracle"
+root = "Oracle"

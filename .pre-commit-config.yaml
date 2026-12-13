@@ -19,5 +19,5 @@ repos:
         name: go arch guardrails
         entry: go test -run TestArch .
         language: system
-        files: \.(go|md|qnt)$
+        files: \.(go|md)$
         pass_filenames: false
