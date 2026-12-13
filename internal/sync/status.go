@@ -36,6 +36,12 @@ func Status(ctx context.Context, docPath string, api API, cfg *config.Data, prof
 	if err != nil {
 		return "", err
 	}
+	return StatusDocument(ctx, doc, api, cfg, profile, stdout, stderr)
+}
+
+func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Data, profile string, stdout, stderr io.Writer) (string, error) {
+	docPath := doc.Path
+	var err error
 	var saved map[string]any
 	var remote *Remote
 	if doc.HasID {
@@ -122,12 +128,15 @@ func Status(ctx context.Context, docPath string, api API, cfg *config.Data, prof
 	}
 
 	var reusedNames, newNames []string
-	for _, ap := range approved.Files {
-		name := filepath.Base(ap.Path())
-		if _, matched := MatchingUpload(ap.Path(), uploads); matched {
-			reusedNames = append(reusedNames, name)
-		} else {
-			newNames = append(newNames, name)
+	if len(approved.Files) > 0 {
+		index := IndexUploads(uploads)
+		for _, ap := range approved.Files {
+			name := filepath.Base(ap.Path())
+			if _, matched := index.Match(ap.Path()); matched {
+				reusedNames = append(reusedNames, name)
+			} else {
+				newNames = append(newNames, name)
+			}
 		}
 	}
 	if len(newNames) == 0 {
@@ -257,6 +266,11 @@ func Diff(ctx context.Context, docPath string, api API, cfg *config.Data, profil
 	if err != nil {
 		return err
 	}
+	return DiffDocument(ctx, doc, api, cfg, profile, baseOnly, stdout, stderr)
+}
+
+func DiffDocument(ctx context.Context, doc *Document, api API, cfg *config.Data, profile string, baseOnly bool, stdout, stderr io.Writer) error {
+	docPath := doc.Path
 	var saved map[string]any
 	var remote *Remote
 	if doc.HasID {
@@ -314,11 +328,14 @@ func Diff(ctx context.Context, docPath string, api API, cfg *config.Data, profil
 				return err
 			}
 			urls := make(map[string]string, len(approved.Files)+len(linkURLs))
-			for _, ap := range approved.Files {
-				if matched, ok := MatchingUpload(ap.Path(), uploads); ok {
-					urls[ap.Path()] = transclude.DownloadURL(remote.BaseURL, matched)
-				} else {
-					urls[ap.Path()] = "UPLOAD_PENDING:" + filepath.Base(ap.Path())
+			if len(approved.Files) > 0 {
+				index := IndexUploads(uploads)
+				for _, ap := range approved.Files {
+					if matched, ok := index.Match(ap.Path()); ok {
+						urls[ap.Path()] = transclude.DownloadURL(remote.BaseURL, matched)
+					} else {
+						urls[ap.Path()] = "UPLOAD_PENDING:" + filepath.Base(ap.Path())
+					}
 				}
 			}
 			for k, v := range linkURLs {

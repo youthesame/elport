@@ -30,13 +30,17 @@ func verifyDocUnchanged(docPath string, initial []byte) error {
 }
 
 func Pull(ctx context.Context, docPath string, api API, cfg *config.Data, profile string, stdout, stderr io.Writer) (string, error) {
-	initialRaw, err := os.ReadFile(docPath)
+	doc, err := ReadDocument(docPath, cfg)
 	if err != nil {
 		return "", err
 	}
-	doc, err := parseDocumentBytes(docPath, initialRaw, cfg)
-	if err != nil {
-		return "", err
+	return PullDocument(ctx, doc, api, cfg, profile, stdout, stderr)
+}
+
+func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data, profile string, stdout, stderr io.Writer) (string, error) {
+	docPath, initialRaw := doc.Path, doc.raw
+	if initialRaw == nil {
+		return "", errors.New("document was not read from disk; re-run 'elport pull'")
 	}
 	if !doc.HasID {
 		return "", errors.New("id is required")

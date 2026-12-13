@@ -313,6 +313,12 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 	if err != nil {
 		return "", err
 	}
+	return PushDocument(ctx, doc, api, cfg, opts, stdout, stderr)
+}
+
+func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data, opts PushOptions, stdout, stderr io.Writer) (string, error) {
+	docPath := doc.Path
+	var err error
 	confirmHex := ""
 	if opts.ConfirmRemote != "" {
 		confirmHex, err = ValidateConfirmHash(opts.ConfirmRemote)
@@ -633,11 +639,14 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 	}
 	reused := map[string]transclude.Upload{}
 	var newUploads []plan.ApprovedUploadPath
-	for _, ap := range approved.Files {
-		if matched, ok := MatchingUpload(ap.Path(), uploads); ok {
-			reused[ap.Path()] = matched
-		} else {
-			newUploads = append(newUploads, ap)
+	if len(approved.Files) > 0 {
+		index := IndexUploads(uploads)
+		for _, ap := range approved.Files {
+			if matched, ok := index.Match(ap.Path()); ok {
+				reused[ap.Path()] = matched
+			} else {
+				newUploads = append(newUploads, ap)
+			}
 		}
 	}
 
@@ -715,7 +724,8 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 
 	pendingCreate := saved != nil && truthyField(saved, "pending_create")
 	eid := doc.ID
-	if !doc.HasID {
+	isNew := !doc.HasID
+	if isNew {
 		title := strField(meta.Values, "title")
 		if title == "" {
 			title = PathStem(filepath.Base(docPath))
@@ -739,6 +749,8 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 		if err := AtomicWriteDoc(docPath, frontmatter.Render(meta, string(doc.Body))); err != nil {
 			return "", fmt.Errorf("created %s/%d, but failed to write %s: %w", doc.Entity, eid, filepath.Base(docPath), err)
 		}
+		doc.ID = eid
+		doc.HasID = true
 		if targetCT == 1 {
 			err = SaveState(baseURL, doc.Entity, eid, docPath, nil)
 		} else {
@@ -861,7 +873,7 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 		len(transclude.UnmatchedDownloadURLs(string(remoteBody), uploads, baseURL)) == 0 &&
 		payloadMatchesRemote
 
-	if !unchanged && (htmlFlow || (doc.HasID && (len(approved.Files) > 0 || moved))) {
+	if !unchanged && (htmlFlow || (!isNew && (len(approved.Files) > 0 || moved))) {
 		latest, err := remote.Get(ctx)
 		if err != nil {
 			return "", err
@@ -1066,7 +1078,7 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 		modeLabel = "html"
 	}
 	_, _ = fmt.Fprintf(stdout, "pushed %s/%d: %s\n", doc.Entity, eid, title)
-	if !doc.HasID {
+	if isNew {
 		_, _ = fmt.Fprintf(stdout, "  created (id: %d written to %s)\n", eid, filepath.Base(docPath))
 	}
 	if confirmHex != "" {
@@ -1104,7 +1116,7 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 		_, _ = fmt.Fprintf(stdout, "  → %s\n", shareURL)
 	}
 	var details []string
-	if !doc.HasID {
+	if isNew {
 		details = append(details, "created")
 	}
 	if bodyChanged {

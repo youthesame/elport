@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -531,4 +532,238 @@ func TestRunBatchStatusAndDiffRunConcurrentlyButPrintInInputOrder(t *testing.T) 
 			t.Fatalf("%s: concurrent documents must share /users/me, got %d", command, got)
 		}
 	}
+}
+
+func TestRunBatchPushDryRunRunsConcurrentlyWithoutWriting(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("ELABFTW_BASE_URL", "")
+	t.Setenv("ELABFTW_API_KEY", "")
+
+	ids := []string{"41", "42", "43", "44", "45"}
+	seen := make(chan struct{})
+	var once gosync.Once
+	var armed atomic.Bool
+	var meCalls, infoCalls, catCalls, statCalls atomic.Int32
+	var mu gosync.Mutex
+	var writes []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if armed.Load() && r.Method != http.MethodGet {
+			mu.Lock()
+			writes = append(writes, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+		}
+		switch {
+		case r.URL.Path == "/api/v2/users/me":
+			meCalls.Add(1)
+			_, _ = w.Write([]byte(`{"userid":7,"team":3,"teams":[{"id":3,"is_admin":0}]}`))
+		case r.URL.Path == "/api/v2/info":
+			infoCalls.Add(1)
+			time.Sleep(50 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"elabftw_version":"6.0.9"}`))
+		case r.URL.Path == "/api/v2/teams/3/experiments_categories":
+			catCalls.Add(1)
+			_, _ = w.Write([]byte(`[{"id":5,"title":"Assay"}]`))
+		case r.URL.Path == "/api/v2/teams/3/experiments_status":
+			statCalls.Add(1)
+			_, _ = w.Write([]byte(`[{"id":6,"title":"Running"}]`))
+		case strings.HasPrefix(r.URL.Path, "/api/v2/experiments/"):
+			id := strings.TrimPrefix(r.URL.Path, "/api/v2/experiments/")
+			if armed.Load() {
+				switch id {
+				case ids[0]:
+					select {
+					case <-seen:
+					case <-time.After(5 * time.Second):
+						http.Error(w, "first document was not fetched concurrently with the last", http.StatusInternalServerError)
+						return
+					}
+				case ids[len(ids)-1]:
+					once.Do(func() { close(seen) })
+				}
+			}
+			_, _ = w.Write([]byte(`{"id":` + id + `,"title":"Doc ` + id + `","content_type":2,"body":"remote ` + id + `\n","userid":7,"team":3,"canread_base":20,"uploads":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	work := t.TempDir()
+	env := cli.Env{WorkDir: work, Keyring: &memKeyring{}, ClientOpts: []client.Option{client.WithRootCAs(pool)}}
+	var out, errBuf bytes.Buffer
+	if code := cli.RunWithEnv(context.Background(), []string{"login", "lab"}, strings.NewReader(srv.URL+"\n1-key\n"), &out, &errBuf, env); code != cli.ExitOK {
+		t.Fatalf("login failed: code=%d stderr=%q", code, errBuf.String())
+	}
+	var paths []string
+	contents := map[string]string{}
+	bases := map[string]map[string]any{}
+	for i, id := range ids {
+		sub := filepath.Join(work, string(rune('a'+i)))
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(sub, "report.md")
+		paths = append(paths, p)
+		content := "---\nid: " + id + "\nentity: experiments\nprofile: lab\ntitle: Doc " + id + "\ncategory: Assay\nstatus: Running\nread: team\n---\n\nlocal " + id + " <b>x</b>\n"
+		contents[p] = content
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		remote := "remote " + id + "\n"
+		if err := state.Save(srv.URL, "experiments", id, map[string]any{
+			"remote_base": remote,
+			"local_base":  remote,
+			"meta_base":   map[string]any{"title": "Doc " + id},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := state.Load(srv.URL, "experiments", id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bases[id] = saved
+	}
+
+	armed.Store(true)
+	meCalls.Store(0)
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.RunWithEnv(context.Background(), []string{"push", "--dry-run", work}, nil, &out, &errBuf, env); code != cli.ExitOK {
+		t.Fatalf("push --dry-run failed: code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+	}
+	stdout := out.String()
+	prev := -1
+	for i, p := range paths {
+		for _, marker := range []string{"✓ " + p + "  experiments/" + ids[i] + "  dry run\n", "=== " + p + "\n"} {
+			at := strings.Index(stdout, marker)
+			if at <= prev {
+				t.Fatalf("dry-run output %q is missing or out of input order:\n%s", marker, stdout)
+			}
+			prev = at
+		}
+		section := stdout[prev:]
+		if i+1 < len(paths) {
+			section = section[:strings.Index(section, "✓ "+paths[i+1])]
+		}
+		for _, want := range []string{"category: 5", "status: Running", "permissions: read→team"} {
+			if !strings.Contains(section, want) {
+				t.Fatalf("dry-run plan for %s is missing %q:\n%s", p, want, section)
+			}
+		}
+	}
+	if got := strings.Count(errBuf.String(), "eLabFTW 6.x strips raw HTML"); got != len(ids) {
+		t.Fatalf("want one raw-HTML warning per document, got %d: %q", got, errBuf.String())
+	}
+	if meCalls.Load() != 1 || infoCalls.Load() != 1 || catCalls.Load() != 1 || statCalls.Load() != 1 {
+		t.Fatalf("concurrent documents must share cached lookups: me=%d info=%d categories=%d statuses=%d", meCalls.Load(), infoCalls.Load(), catCalls.Load(), statCalls.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(writes) != 0 {
+		t.Fatalf("push --dry-run must only send GET requests, got %v", writes)
+	}
+	for i, p := range paths {
+		if got, err := os.ReadFile(p); err != nil || string(got) != contents[p] {
+			t.Fatalf("push --dry-run changed %s: %q err=%v", p, got, err)
+		}
+		saved, err := state.Load(srv.URL, "experiments", ids[i])
+		if err != nil || fmt.Sprint(saved) != fmt.Sprint(bases[ids[i]]) {
+			t.Fatalf("push --dry-run changed the base of %s: %v err=%v", ids[i], saved, err)
+		}
+	}
+}
+
+func TestRunBatchIdentityComesFromProcessedDocument(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("ELABFTW_BASE_URL", "")
+	t.Setenv("ELABFTW_API_KEY", "")
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v2/users/me":
+			_, _ = w.Write([]byte(`{"userid":7,"team":3}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/experiments":
+			w.Header().Set("Location", "/api/v2/experiments/77")
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/experiments/77":
+			_, _ = w.Write([]byte(`{"id":77,"title":"New","content_type":2,"body":"","userid":7,"team":3}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v2/experiments/77":
+			http.Error(w, `{"description":"rejected"}`, http.StatusBadRequest)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	work := t.TempDir()
+	env := cli.Env{WorkDir: work, Keyring: &memKeyring{}, ClientOpts: []client.Option{client.WithRootCAs(pool)}}
+	var out, errBuf bytes.Buffer
+	if code := cli.RunWithEnv(context.Background(), []string{"login", "lab"}, strings.NewReader(srv.URL+"\n1-key\n"), &out, &errBuf, env); code != cli.ExitOK {
+		t.Fatalf("login failed: code=%d stderr=%q", code, errBuf.String())
+	}
+	write := func(p, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(want int, args ...string) string {
+		t.Helper()
+		out.Reset()
+		errBuf.Reset()
+		if code := cli.RunWithEnv(context.Background(), args, nil, &out, &errBuf, env); code != want {
+			t.Fatalf("%v: code=%d, want %d; stdout=%q stderr=%q", args, code, want, out.String(), errBuf.String())
+		}
+		return out.String()
+	}
+	expectLine := func(stdout, prefix string) {
+		t.Helper()
+		if !strings.Contains(stdout, prefix) {
+			t.Fatalf("batch output missing %q:\n%s\nstderr:\n%s", prefix, stdout, errBuf.String())
+		}
+	}
+
+	pushDir := filepath.Join(work, "push")
+	newDoc := filepath.Join(pushDir, "a", "new.md")
+	write(newDoc, "---\ntitle: New\nprofile: lab\n---\n\nhello\n")
+	badID := filepath.Join(pushDir, "b", "bad.md")
+	write(badID, "---\nid: 0\nprofile: lab\n---\n\nbad id\n")
+	stdout := run(cli.ExitError, "push", newDoc, badID)
+	expectLine(stdout, "✗ "+newDoc+"  experiments/77  ")
+	expectLine(stdout, "✗ "+badID+"  experiments/-  ")
+	if got, _ := os.ReadFile(newDoc); !strings.Contains(string(got), "id: 77") {
+		t.Fatalf("created id must be persisted before the failing step: %q", got)
+	}
+
+	statusDir := filepath.Join(work, "status")
+	plain := filepath.Join(statusDir, "plain", "doc.md")
+	configured := filepath.Join(statusDir, "configured", "doc.md")
+	pinned := filepath.Join(statusDir, "pinned", "doc.md")
+	write(plain, "---\ntitle: Plain\n---\n\nbody\n")
+	write(configured, "---\ntitle: Configured\n---\n\nbody\n")
+	write(filepath.Join(statusDir, "configured", ".elport.toml"), "entity = \"items\"\n")
+	write(pinned, "---\nentity: experiments\ntitle: Pinned\n---\n\nbody\n")
+
+	stdout = run(cli.ExitOK, "status", plain, configured, pinned)
+	expectLine(stdout, "* "+plain+"  experiments/-  not pushed yet\n")
+	expectLine(stdout, "* "+configured+"  items/-  not pushed yet\n")
+	expectLine(stdout, "* "+pinned+"  experiments/-  not pushed yet\n")
+
+	stdout = run(cli.ExitError, "status", "--entity", "items", plain, configured, pinned)
+	expectLine(stdout, "* "+plain+"  items/-  not pushed yet\n")
+	expectLine(stdout, "* "+configured+"  items/-  not pushed yet\n")
+	expectLine(stdout, "✗ "+pinned+"  experiments/-  entity mismatch between frontmatter and CLI\n")
 }

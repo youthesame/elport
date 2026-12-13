@@ -620,7 +620,7 @@ func loadDocument(docPath, cliEntity string, stderr io.Writer, env Env) (*config
 	}
 	metaEntity, _ := doc.Meta.Values["entity"].(string)
 	if cliEntity != "" && metaEntity != "" && cliEntity != metaEntity {
-		return nil, nil, errors.New("entity mismatch between frontmatter and CLI")
+		return nil, doc, errors.New("entity mismatch between frontmatter and CLI")
 	}
 	if cliEntity != "" && metaEntity == "" {
 		data.Raw["entity"] = cliEntity
@@ -629,10 +629,10 @@ func loadDocument(docPath, cliEntity string, stderr io.Writer, env Env) (*config
 	return data, doc, nil
 }
 
-func docTarget(docPath, cliProfile, cliEntity string, stderr io.Writer, env Env, cache *clientCache) (*config.Data, sync.API, error) {
+func docTarget(docPath, cliProfile, cliEntity string, stderr io.Writer, env Env, cache *clientCache) (*config.Data, *sync.Document, sync.API, error) {
 	data, doc, err := loadDocument(docPath, cliEntity, stderr, env)
 	if err != nil {
-		return nil, nil, err
+		return nil, doc, nil, err
 	}
 	metaProf, _ := doc.Meta.Values["profile"].(string)
 	api := &lazyAPI{
@@ -641,7 +641,7 @@ func docTarget(docPath, cliProfile, cliEntity string, stderr io.Writer, env Env,
 			return c, err
 		},
 	}
-	return data, api, nil
+	return data, doc, api, nil
 }
 
 func writeJSON(w io.Writer, v any) error {
@@ -782,17 +782,25 @@ func runComments(ctx context.Context, cmd *Command, stdout, stderr io.Writer, en
 		}
 		return sync.PostComment(ctx, c, entity, eid, cmd.Text, stdout)
 	}
-	data, c, err := docTarget(cmd.Doc, cmd.Profile, cmd.Entity, stderr, env, nil)
+	data, doc, c, err := docTarget(cmd.Doc, cmd.Profile, cmd.Entity, stderr, env, nil)
 	if err != nil {
 		return err
 	}
+	if cmd.Name == "comment" {
+		if err := requireWritable(data, "post a comment"); err != nil {
+			return err
+		}
+		if strings.TrimSpace(cmd.Text) == "" {
+			return errors.New("comment text is empty")
+		}
+	}
+	if !doc.HasID {
+		return errors.New("id is required")
+	}
 	if cmd.Name == "comments" {
-		return sync.Comments(ctx, cmd.Doc, c, data, stdout)
+		return sync.ShowComments(ctx, c, doc.Entity, doc.ID, stdout)
 	}
-	if err := requireWritable(data, "post a comment"); err != nil {
-		return err
-	}
-	return sync.Comment(ctx, cmd.Doc, c, data, cmd.Text, stdout)
+	return sync.PostComment(ctx, c, doc.Entity, doc.ID, cmd.Text, stdout)
 }
 
 func discoverDocuments(root string) ([]string, int) {
@@ -866,41 +874,33 @@ func expandDocPaths(paths []string) ([]string, int) {
 	return found, skipped
 }
 
-func docIdent(p string) string {
-	raw, err := os.ReadFile(p)
-	if err != nil {
+func batchIdent(doc *sync.Document, cliEntity string) string {
+	if doc == nil {
+		if slices.Contains(entities, cliEntity) {
+			return cliEntity + "/-"
+		}
 		return "experiments/-"
 	}
-	norm := strings.ReplaceAll(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\r", "\n")
-	meta, _, err := frontmatter.Parse(norm)
-	if err != nil {
-		return "experiments/-"
+	if !doc.HasID {
+		return doc.Entity + "/-"
 	}
-	ent, _ := meta.Values["entity"].(string)
-	if ent == "" {
-		ent = "experiments"
-	}
-	idVal, exists := meta.Values["id"]
-	if !exists || idVal == nil {
-		return ent + "/-"
-	}
-	return fmt.Sprintf("%s/%v", ent, idVal)
+	return fmt.Sprintf("%s/%d", doc.Entity, doc.ID)
 }
 
-func runDocOne(ctx context.Context, cmd *Command, docPath string, stdin io.Reader, stdout, stderr io.Writer, env Env, batch bool, cache *clientCache) (string, bool, error) {
-	data, c, err := docTarget(docPath, cmd.Profile, cmd.Entity, stderr, env, cache)
+func runDocOne(ctx context.Context, cmd *Command, docPath string, stdin io.Reader, stdout, stderr io.Writer, env Env, batch bool, cache *clientCache) (string, bool, *sync.Document, error) {
+	data, doc, c, err := docTarget(docPath, cmd.Profile, cmd.Entity, stderr, env, cache)
 	if err != nil {
-		return "", false, err
+		return "", false, doc, err
 	}
 	switch cmd.Name {
 	case "push":
 		if !cmd.DryRun {
 			if err := requireWritable(data, "push"); err != nil {
-				return "", true, err
+				return "", true, doc, err
 			}
 		}
 		wd, _ := env.workDir()
-		s, err := sync.Push(ctx, docPath, c, data, sync.PushOptions{
+		s, err := sync.PushDocument(ctx, doc, c, data, sync.PushOptions{
 			Profile:       cmd.Profile,
 			DryRun:        cmd.DryRun,
 			Force:         cmd.Force,
@@ -910,41 +910,55 @@ func runDocOne(ctx context.Context, cmd *Command, docPath string, stdin io.Reade
 			CanPrompt:     !batch && env.canPrompt(stdin, stdout),
 			WorkDir:       wd,
 		}, stdout, stderr)
-		return s, true, err
+		return s, true, doc, err
 	case "pull":
-		s, err := sync.Pull(ctx, docPath, c, data, cmd.Profile, stdout, stderr)
-		return s, true, err
+		s, err := sync.PullDocument(ctx, doc, c, data, cmd.Profile, stdout, stderr)
+		return s, true, doc, err
 	case "status":
-		s, err := sync.Status(ctx, docPath, c, data, cmd.Profile, stdout, stderr)
-		return s, true, err
+		s, err := sync.StatusDocument(ctx, doc, c, data, cmd.Profile, stdout, stderr)
+		return s, true, doc, err
 	case "diff":
-		err := sync.Diff(ctx, docPath, c, data, cmd.Profile, cmd.Base, stdout, stderr)
-		return "", false, err
+		err := sync.DiffDocument(ctx, doc, c, data, cmd.Profile, cmd.Base, stdout, stderr)
+		return "", false, doc, err
 	case "fetch":
-		s, err := sync.Fetch(ctx, docPath, c, data, cmd.Profile, stdout, stderr)
-		return s, true, err
+		s, err := sync.FetchDocument(ctx, doc, c, data, cmd.Profile, stdout, stderr)
+		return s, true, doc, err
 	default:
-		return "", false, fmt.Errorf("%s: not yet implemented in Go build", cmd.Name)
+		return "", false, doc, fmt.Errorf("%s: not yet implemented in Go build", cmd.Name)
 	}
 }
 
 const batchReadWorkers = 8
 
 func orderedParallel[T any](n, workers int, run func(int) T, emit func(int, T)) {
+	if workers <= 1 || n <= 1 {
+		for i := range n {
+			emit(i, run(i))
+		}
+		return
+	}
 	slots := make(chan struct{}, workers)
+	window := make(chan struct{}, 2*workers)
 	results := make([]chan T, n)
 	for i := range results {
 		results[i] = make(chan T, 1)
 	}
 	go func() {
 		for i := range n {
+			window <- struct{}{}
 			slots <- struct{}{}
-			go func() { results[i] <- run(i) }()
+			ch := results[i]
+			go func() {
+				defer func() { <-slots }()
+				ch <- run(i)
+			}()
 		}
 	}()
 	for i := range n {
-		emit(i, <-results[i])
-		<-slots
+		res := <-results[i]
+		results[i] = nil
+		emit(i, res)
+		<-window
 	}
 }
 
@@ -952,7 +966,7 @@ func runDocCommand(ctx context.Context, cmd *Command, stdin io.Reader, stdout, s
 	cache := newClientCache()
 	if len(cmd.Docs) == 1 {
 		if info, err := os.Stat(cmd.Docs[0]); err != nil || !info.IsDir() {
-			if _, _, err := runDocOne(ctx, cmd, cmd.Docs[0], stdin, stdout, stderr, env, false, cache); err != nil {
+			if _, _, _, err := runDocOne(ctx, cmd, cmd.Docs[0], stdin, stdout, stderr, env, false, cache); err != nil {
 				_, _ = fmt.Fprintln(stderr, err.Error())
 				return ExitError
 			}
@@ -979,37 +993,44 @@ func runDocCommand(ctx context.Context, cmd *Command, stdin io.Reader, stdout, s
 	type docResult struct {
 		summary        string
 		hasSummary     bool
+		doc            *sync.Document
 		err            error
 		capOut, capErr bytes.Buffer
 	}
 	workers := 1
-	if cmd.Name == "status" || cmd.Name == "diff" {
+	if cmd.Name == "status" || cmd.Name == "diff" || (cmd.Name == "push" && cmd.DryRun) {
 		workers = batchReadWorkers
 	}
+	showOut := cmd.Name == "diff" || cmd.DryRun
 	counts := map[string]int{}
 	orderedParallel(len(docs), workers, func(i int) *docResult {
 		r := &docResult{}
-		r.summary, r.hasSummary, r.err = runDocOne(ctx, cmd, docs[i], nil, &r.capOut, &r.capErr, env, true, cache)
+		var out io.Writer = io.Discard
+		if showOut {
+			out = &r.capOut
+		}
+		r.summary, r.hasSummary, r.doc, r.err = runDocOne(ctx, cmd, docs[i], nil, out, &r.capErr, env, true, cache)
 		return r
 	}, func(i int, r *docResult) {
 		p := docs[i]
+		ident := batchIdent(r.doc, cmd.Entity)
 		if r.err != nil {
 			counts["✗"]++
-			_, _ = fmt.Fprintf(stdout, "✗ %s  %s  %s\n", p, docIdent(p), r.err.Error())
+			_, _ = fmt.Fprintf(stdout, "✗ %s  %s  %s\n", p, ident, r.err.Error())
 		} else if r.hasSummary {
 			m := mark
 			if r.summary == sync.UpToDate {
 				m = "·"
 			}
 			counts[m]++
-			_, _ = fmt.Fprintf(stdout, "%s %s  %s  %s\n", m, p, docIdent(p), r.summary)
+			_, _ = fmt.Fprintf(stdout, "%s %s  %s  %s\n", m, p, ident, r.summary)
 		}
 		for _, line := range strings.Split(strings.TrimSuffix(r.capErr.String(), "\n"), "\n") {
 			if line != "" {
 				_, _ = fmt.Fprintf(stderr, "    %s\n", line)
 			}
 		}
-		if r.capOut.Len() > 0 && (cmd.Name == "diff" || cmd.DryRun) {
+		if r.capOut.Len() > 0 {
 			_, _ = fmt.Fprintf(stdout, "=== %s\n", p)
 			_, _ = io.WriteString(stdout, r.capOut.String())
 		}
