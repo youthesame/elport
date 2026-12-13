@@ -1,0 +1,43 @@
+# Docker twin of the Apple `container` path; elab-container.sh uses it when `container` is absent.
+# Same pinned digests (images.env); HTTPS with the ephemeral certificate in ELAB_TLS_DIR; 127.0.0.1 only.
+name: elport-contract
+services:
+  db:
+    image: ${MYSQL_IMAGE}
+    environment:
+      MYSQL_ROOT_PASSWORD: contract-root
+      MYSQL_DATABASE: elabftw
+      MYSQL_USER: elabftw
+      MYSQL_PASSWORD: contract-db
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uelabftw", "-pcontract-db", "--silent"]
+      interval: 2s
+      retries: 90
+  web:
+    image: ${ELAB_IMAGE}
+    user: "1000:1000"
+    depends_on:
+      db: { condition: service_healthy }
+    ports: ["127.0.0.1:${ELAB_PORT:-3149}:8080"]
+    environment:
+      DB_HOST: db
+      DB_NAME: elabftw
+      DB_USER: elabftw
+      DB_PASSWORD: contract-db
+      SECRET_KEY: ${ELAB_SECRET_KEY}
+      SITE_URL: https://127.0.0.1:${ELAB_PORT:-3149}
+      TLS_CERT_PATH: /tls/cert.pem
+      TLS_KEY_PATH: /tls/key.pem
+      PHP_TIMEZONE: UTC
+      TZ: UTC
+    volumes:
+      - ${ELAB_TLS_DIR:?set by elab-container.sh}:/tls:ro
+    tmpfs:
+      - /run:mode=755,uid=1000,gid=1000,exec,nosuid,nodev
+      - /var/cache/elabftw:mode=755,uid=1000,gid=1000,exec,nosuid,nodev
+      - /var/lib/elabftw/exports:mode=755,uid=1000,gid=1000,noexec,nosuid,nodev
+      - /var/lib/elabftw/uploads:mode=755,uid=1000,gid=1000,noexec,nosuid,nodev
+    healthcheck:
+      test: ["CMD", "sh", "/etc/nginx/healthcheck.sh"]
+      interval: 2s
+      retries: 90

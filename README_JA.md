@@ -213,7 +213,7 @@ npx skills add youthesame/elport
 リポジトリ内のドキュメント:
 
 - [docs/ELABFTW-API.md](docs/ELABFTW-API.md): 実測した eLabFTW REST API の挙動
-- [AGENTS.md](AGENTS.md): 不変条件、アーキテクチャ境界、検証コマンド（`go vet ./... && go test -race ./...`。ライブ確認は <https://demo.elabftw.net> のみ）
+- [AGENTS.md](AGENTS.md): 不変条件、アーキテクチャ境界、検証コマンド（`go vet ./... && go test -race ./...`。ライブ確認は `testdata/contract/elab-container.sh` が `127.0.0.1` に立てる使い捨てコンテナのみ）
 - [`python` ブランチ](https://github.com/youthesame/elport/tree/python): 旧 Python `v0.1.x` と過去の ADR 履歴
 
 ## 謝辞
