@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	gosync "sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -322,10 +323,10 @@ func TestRunBatchPushSharesMeCacheAcrossDocuments(t *testing.T) {
 			_, _ = w.Write([]byte(`{"userid":7,"team":3}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/experiments/42":
 			exp42Calls.Add(1)
-			_, _ = w.Write([]byte(`{"id":42,"title":"Doc 42","content_type":2,"body":"same 42\n","userid":7,"team":3,"uploads":[]}`))
+			_, _ = w.Write([]byte(`{"id":42,"title":"Doc 42","content_type":2,"body":"same 42\n","userid":7,"team":3,"canread_base":30,"uploads":[]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/experiments/43":
 			exp43Calls.Add(1)
-			_, _ = w.Write([]byte(`{"id":43,"title":"Doc 43","content_type":2,"body":"same 43\n","userid":7,"team":3,"uploads":[]}`))
+			_, _ = w.Write([]byte(`{"id":43,"title":"Doc 43","content_type":2,"body":"same 43\n","userid":7,"team":3,"canread_base":30,"uploads":[]}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -350,39 +351,184 @@ func TestRunBatchPushSharesMeCacheAcrossDocuments(t *testing.T) {
 		t.Fatalf("login must verify the api_key with one /users/me call, got %d", got)
 	}
 
-	for _, doc := range []struct {
+	docs := []struct {
 		dir  string
 		id   string
 		body string
 	}{
 		{"a", "42", "same 42\n"},
 		{"b", "43", "same 43\n"},
-	} {
-		sub := filepath.Join(work, doc.dir)
+	}
+	writeDocs := func(extraMeta string) {
+		for _, doc := range docs {
+			sub := filepath.Join(work, doc.dir)
+			if err := os.MkdirAll(sub, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sub, "report.md"), []byte("---\nid: "+doc.id+"\nentity: experiments\nprofile: lab\ntitle: Doc "+doc.id+"\n"+extraMeta+"---\n\n"+doc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := state.Save(srv.URL, "experiments", doc.id, map[string]any{
+				"remote_base": doc.body,
+				"local_base":  doc.body,
+				"meta_base":   map[string]any{"title": "Doc " + doc.id},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	batchPush := func() {
+		t.Helper()
+		exp42Calls.Store(0)
+		exp43Calls.Store(0)
+		meCalls.Store(0)
+		out.Reset()
+		errBuf.Reset()
+		if code := cli.RunWithEnv(context.Background(), []string{"push", work}, nil, &out, &errBuf, env); code != cli.ExitOK {
+			t.Fatalf("batch push failed: code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+		}
+		if exp42Calls.Load() != 1 || exp43Calls.Load() != 1 {
+			t.Fatalf("expected both documents to be fetched once, got exp42=%d exp43=%d", exp42Calls.Load(), exp43Calls.Load())
+		}
+	}
+
+	writeDocs("")
+	batchPush()
+	if got := meCalls.Load(); got != 0 {
+		t.Fatalf("batch push of plain Markdown documents must not call /users/me, got %d", got)
+	}
+
+	writeDocs("read: team\n")
+	batchPush()
+	if got := meCalls.Load(); got != 1 {
+		t.Fatalf("batch push across 2 documents needing identity on same profile must call /users/me once, got %d", got)
+	}
+}
+
+func TestRunBatchStatusAndDiffRunConcurrentlyButPrintInInputOrder(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("ELABFTW_BASE_URL", "")
+	t.Setenv("ELABFTW_API_KEY", "")
+
+	ids := []string{"41", "42", "43", "44", "45"}
+	type barrier struct {
+		seen chan struct{}
+		once gosync.Once
+	}
+	var meCalls, infoCalls atomic.Int32
+	var current atomic.Pointer[barrier]
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v2/users/me":
+			meCalls.Add(1)
+			_, _ = w.Write([]byte(`{"userid":7,"team":3}`))
+		case r.URL.Path == "/api/v2/info":
+			infoCalls.Add(1)
+			time.Sleep(50 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"elabftw_version":"6.0.9"}`))
+		case strings.HasPrefix(r.URL.Path, "/api/v2/experiments/"):
+			id := strings.TrimPrefix(r.URL.Path, "/api/v2/experiments/")
+			if b := current.Load(); b != nil {
+				switch id {
+				case ids[0]:
+					select {
+					case <-b.seen:
+					case <-time.After(5 * time.Second):
+						http.Error(w, "first document was not fetched concurrently with the last", http.StatusInternalServerError)
+						return
+					}
+				case ids[len(ids)-1]:
+					b.once.Do(func() { close(b.seen) })
+				}
+			}
+			_, _ = w.Write([]byte(`{"id":` + id + `,"title":"Doc ` + id + `","content_type":2,"body":"remote ` + id + ` <b>x</b>\n","userid":7,"team":3,"uploads":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	work := t.TempDir()
+	env := cli.Env{WorkDir: work, Keyring: &memKeyring{}, ClientOpts: []client.Option{client.WithRootCAs(pool)}}
+	var out, errBuf bytes.Buffer
+	if code := cli.RunWithEnv(context.Background(), []string{"login", "lab"}, strings.NewReader(srv.URL+"\n1-key\n"), &out, &errBuf, env); code != cli.ExitOK {
+		t.Fatalf("login failed: code=%d stderr=%q", code, errBuf.String())
+	}
+	var paths []string
+	for i, id := range ids {
+		sub := filepath.Join(work, string(rune('a'+i)))
 		if err := os.MkdirAll(sub, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(sub, "report.md"), []byte("---\nid: "+doc.id+"\nentity: experiments\nprofile: lab\ntitle: Doc "+doc.id+"\n---\n\n"+doc.body), 0o644); err != nil {
+		p := filepath.Join(sub, "report.md")
+		paths = append(paths, p)
+		if err := os.WriteFile(p, []byte("---\nid: "+id+"\nentity: experiments\nprofile: lab\ntitle: Doc "+id+"\n---\n\nlocal "+id+" <b>x</b>\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := state.Save(srv.URL, "experiments", doc.id, map[string]any{
-			"remote_base": doc.body,
-			"local_base":  doc.body,
-			"meta_base":   map[string]any{"title": "Doc " + doc.id},
+		remote := "remote " + id + " <b>x</b>\n"
+		if err := state.Save(srv.URL, "experiments", id, map[string]any{
+			"remote_base": remote,
+			"local_base":  remote,
+			"meta_base":   map[string]any{"title": "Doc " + id},
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	out.Reset()
-	errBuf.Reset()
-	if code := cli.RunWithEnv(context.Background(), []string{"push", work}, nil, &out, &errBuf, env); code != cli.ExitOK {
-		t.Fatalf("batch push failed: code=%d stdout=%q stderr=%q", code, out.String(), errBuf.String())
-	}
-	if exp42Calls.Load() != 1 || exp43Calls.Load() != 1 {
-		t.Fatalf("expected both documents to be fetched once, got exp42=%d exp43=%d", exp42Calls.Load(), exp43Calls.Load())
-	}
-	if got := meCalls.Load(); got != 1 {
-		t.Fatalf("batch push across 2 documents on same profile must call /users/me once, got %d", got)
+	for _, tc := range []struct {
+		command string
+		warning string
+		info    int32
+	}{
+		{"status", "eLabFTW 6.x strips raw HTML", 1},
+		{"diff", "server normalization noise", 0},
+	} {
+		command := tc.command
+		current.Store(&barrier{seen: make(chan struct{})})
+		meCalls.Store(0)
+		infoCalls.Store(0)
+		out.Reset()
+		errBuf.Reset()
+		if code := cli.RunWithEnv(context.Background(), []string{command, work}, nil, &out, &errBuf, env); code != cli.ExitOK {
+			t.Fatalf("%s failed: code=%d stdout=%q stderr=%q", command, code, out.String(), errBuf.String())
+		}
+		stdout := out.String()
+		prev := -1
+		for i, p := range paths {
+			marker := p + "  "
+			if command == "diff" {
+				marker = "=== " + p + "\n"
+			}
+			at := strings.Index(stdout, marker)
+			if at <= prev {
+				t.Fatalf("%s output for %s is missing or out of input order:\n%s", command, p, stdout)
+			}
+			prev = at
+			if command == "diff" {
+				section := stdout[at+len(marker):]
+				if i+1 < len(paths) {
+					section = section[:strings.Index(section, "=== "+paths[i+1])]
+				}
+				for j, other := range ids {
+					if strings.Contains(section, "local "+other) != (i == j) {
+						t.Fatalf("diff section for %s is interleaved with document %s:\n%s", p, other, section)
+					}
+				}
+			}
+		}
+		if got := strings.Count(errBuf.String(), tc.warning); got != len(ids) {
+			t.Fatalf("%s: want one warning per document, got %d: %q", command, got, errBuf.String())
+		}
+		if got := infoCalls.Load(); got != tc.info {
+			t.Fatalf("%s: concurrent documents must share /info, got %d calls, want %d", command, got, tc.info)
+		}
+		if got := meCalls.Load(); got > 1 {
+			t.Fatalf("%s: concurrent documents must share /users/me, got %d", command, got)
+		}
 	}
 }
