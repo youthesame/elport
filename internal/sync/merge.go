@@ -269,6 +269,14 @@ func removeSidecars(docPath, basePath, remotePath string) error {
 
 func Merge(ctx context.Context, docPath string, cfg *config.Data, profile string, resolved bool, stdout io.Writer) error {
 	doc, docErr := ReadDocument(docPath, cfg)
+	return mergeDocument(ctx, docPath, doc, docErr, cfg, profile, resolved, stdout)
+}
+
+func MergeDocument(ctx context.Context, doc *Document, cfg *config.Data, profile string, resolved bool, stdout io.Writer) error {
+	return mergeDocument(ctx, doc.Path, doc, nil, cfg, profile, resolved, stdout)
+}
+
+func mergeDocument(ctx context.Context, docPath string, doc *Document, docErr error, cfg *config.Data, profile string, resolved bool, stdout io.Writer) error {
 	if docErr == nil && doc.HasID {
 		if _, baseURL, _, berr := config.BaseTarget(cfg, profile, metaProfile(doc.Meta)); berr == nil {
 			if saved, serr := state.Load(baseURL, doc.Entity, strconv.Itoa(doc.ID)); serr == nil && saved != nil {

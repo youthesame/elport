@@ -47,11 +47,13 @@ func (e HtmlEntityError) Error() string {
 }
 
 type Document struct {
+	Path   string
 	Meta   frontmatter.Meta
 	Body   LocalBody
 	Entity string
 	ID     int
 	HasID  bool
+	raw    []byte
 }
 
 type Remote struct {
@@ -244,9 +246,11 @@ func parseDocumentBytes(path string, raw []byte, cfg *config.Data) (*Document, e
 		entity = e
 	}
 	doc := &Document{
+		Path:   path,
 		Meta:   meta,
 		Body:   LocalBody(body),
 		Entity: entity,
+		raw:    raw,
 	}
 	if rawID, exists := meta.Values["id"]; exists {
 		id, err := frontmatter.ValidateID(rawID)
@@ -564,14 +568,22 @@ func RemoteSHA256(u transclude.Upload) string {
 	return val
 }
 
-func MatchingUpload(path string, uploads []transclude.Upload) (transclude.Upload, bool) {
-	base := filepath.Base(path)
-	var candidates []transclude.Upload
+type UploadIndex map[string][]transclude.Upload
+
+func IndexUploads(uploads []transclude.Upload) UploadIndex {
+	idx := make(UploadIndex, len(uploads))
 	for _, u := range uploads {
-		if base == transclude.UploadName(u) || base == transclude.SafeName(u.RealName) {
-			candidates = append(candidates, u)
+		name := transclude.UploadName(u)
+		idx[name] = append(idx[name], u)
+		if safe := transclude.SafeName(u.RealName); safe != name {
+			idx[safe] = append(idx[safe], u)
 		}
 	}
+	return idx
+}
+
+func (idx UploadIndex) Match(path string) (transclude.Upload, bool) {
+	candidates := idx[filepath.Base(path)]
 	localHash := ""
 	for _, u := range candidates {
 		rh := RemoteSHA256(u)

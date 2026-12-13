@@ -195,6 +195,11 @@ func Fetch(ctx context.Context, docPath string, api API, cfg *config.Data, profi
 	if err != nil {
 		return "", err
 	}
+	return FetchDocument(ctx, doc, api, cfg, profile, stdout, stderr)
+}
+
+func FetchDocument(ctx context.Context, doc *Document, api API, cfg *config.Data, profile string, stdout, stderr io.Writer) (string, error) {
+	docPath := doc.Path
 	if !doc.HasID {
 		return "", errors.New("id is required")
 	}

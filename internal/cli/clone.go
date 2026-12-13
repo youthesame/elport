@@ -396,9 +396,9 @@ func runClone(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env E
 }
 
 func runMerge(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env) error {
-	data, _, err := docTarget(cmd.Doc, cmd.Profile, cmd.Entity, stderr, env, nil)
+	data, doc, err := loadDocument(cmd.Doc, cmd.Entity, stderr, env)
 	if err != nil {
 		return err
 	}
-	return sync.Merge(ctx, cmd.Doc, data, cmd.Profile, cmd.Resolved, stdout)
+	return sync.MergeDocument(ctx, doc, data, cmd.Profile, cmd.Resolved, stdout)
 }
