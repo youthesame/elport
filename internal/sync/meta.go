@@ -61,7 +61,7 @@ func resolveCatalogID(entries []map[string]any, value any, kind string) (int, er
 				return target, nil
 			}
 		}
-		return 0, fmt.Errorf("%s not found: %v", kind, value)
+		return 0, catalogNotFound(entries, value, kind)
 	}
 	want := fmt.Sprint(value)
 	for _, entry := range entries {
@@ -71,7 +71,33 @@ func resolveCatalogID(entries []map[string]any, value any, kind string) (int, er
 			}
 		}
 	}
-	return 0, fmt.Errorf("%s not found: %v", kind, value)
+	return 0, catalogNotFound(entries, value, kind)
+}
+
+func catalogNotFound(entries []map[string]any, value any, kind string) error {
+	var available []string
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		id, ok := intField(entry, "id")
+		if !ok {
+			continue
+		}
+		label := strField(entry, "title")
+		switch {
+		case label == "" || isAllASCIIDigits(label):
+			label = strconv.Itoa(id)
+		case strings.ContainsAny(label, ",\"\r\n\t") || strings.TrimSpace(label) != label:
+			label = strconv.Quote(label)
+		}
+		if !seen[label] {
+			seen[label] = true
+			available = append(available, label)
+		}
+	}
+	if len(available) == 0 {
+		return fmt.Errorf("%s not found: %v (none configured)", kind, value)
+	}
+	return fmt.Errorf("%s not found: %v (available: %s)", kind, value, strings.Join(available, ", "))
 }
 
 func remoteTags(remote map[string]any) map[string]bool {

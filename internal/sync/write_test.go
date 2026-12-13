@@ -1084,3 +1084,98 @@ func TestPullAndFetchSkipDownloadWhenLocalSHA256Matches(t *testing.T) {
 		t.Fatalf("Fetch with missing local file downloads = %d, want 1", got)
 	}
 }
+
+func TestPushUnknownCatalogValueListsAvailableEntries(t *testing.T) {
+	cases := []struct {
+		name       string
+		field      string
+		value      string
+		categories []map[string]any
+		statuses   []map[string]any
+		dryRun     bool
+		want       string
+	}{
+		{
+			name:       "unknown category name dry run",
+			field:      "category",
+			value:      "Nope",
+			categories: []map[string]any{{"id": json.Number("1"), "title": "Alpha"}, {"id": json.Number("2"), "title": "Beta"}},
+			dryRun:     true,
+			want:       "category not found: Nope (available: Alpha, Beta)",
+		},
+		{
+			name:     "unknown numeric status id dry run",
+			field:    "status",
+			value:    "99",
+			statuses: []map[string]any{{"id": json.Number("3"), "title": "Running"}, {"id": json.Number("4"), "title": "Done"}},
+			dryRun:   true,
+			want:     "status not found: 99 (available: Running, Done)",
+		},
+		{
+			name:     "unknown status name",
+			field:    "status",
+			value:    "Nope",
+			statuses: []map[string]any{{"id": json.Number("3"), "title": "Running"}},
+			want:     "status not found: Nope (available: Running)",
+		},
+		{
+			name:  "empty catalog",
+			field: "category",
+			value: "Nope",
+			want:  "category not found: Nope (none configured)",
+		},
+		{
+			name:       "only entries without valid id",
+			field:      "category",
+			value:      "Nope",
+			categories: []map[string]any{{"title": "NoID"}, {"id": "x", "title": "BadID"}},
+			want:       "category not found: Nope (none configured)",
+		},
+		{
+			name:  "labels fall back, quote, skip and dedupe",
+			field: "category",
+			value: "Nope",
+			categories: []map[string]any{
+				{"id": json.Number("5"), "title": "123"},
+				{"id": json.Number("6"), "title": ""},
+				{"id": json.Number("7"), "title": "a, b"},
+				{"id": json.Number("8"), "title": " pad"},
+				{"title": "NoID"},
+				{"id": "x", "title": "BadID"},
+				{"id": json.Number("9"), "title": "Alpha"},
+				{"id": json.Number("10"), "title": "Alpha"},
+				{"id": json.Number("11"), "title": "Gamma"},
+			},
+			want: `category not found: Nope (available: 5, 6, "a, b", " pad", Alpha, Gamma)`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setIsolatedHome(t)
+			dir := t.TempDir()
+			docPath := filepath.Join(dir, "report.md")
+			content := "---\nid: 1\nentity: experiments\nprofile: test\n" + tc.field + ": '" + tc.value + "'\n---\n\nbody\n"
+			if err := os.WriteFile(docPath, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := state.Save("https://e.example", "experiments", "1", map[string]any{
+				"remote_base": "body\n",
+				"local_base":  "body\n",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			api := newWriteFakeAPI()
+			api.entities["experiments/1"] = map[string]any{"body": "body\n", "content_type": 2, "userid": 1, "team": 7}
+			api.categories["experiments"] = tc.categories
+			api.statuses["experiments"] = tc.statuses
+			var out, errBuf bytes.Buffer
+			_, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{DryRun: tc.dryRun, WorkDir: dir}, &out, &errBuf)
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("got error %v, want %q", err, tc.want)
+			}
+			if len(api.patches) != 0 {
+				t.Fatalf("expected no PATCH, got %+v", api.patches)
+			}
+		})
+	}
+}
