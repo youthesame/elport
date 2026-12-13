@@ -40,3 +40,6 @@ wheels/
 # Secrets / local config
 .env
 .elport.toml
+
+# Lean
+.lake/

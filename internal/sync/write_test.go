@@ -38,6 +38,7 @@ type writeFakeAPI struct {
 	created           [][2]string
 	patches           []map[string]any
 	uploaded          []string
+	attempted         []string
 	addedTags         []string
 	addedLinks        [][4]string
 	nextID            int
@@ -114,7 +115,7 @@ func (f *writeFakeAPI) Create(_ context.Context, entity, title string) (map[stri
 		"title":        title,
 		"body":         "",
 		"content_type": ct,
-		"userid":       json.Number("1"),
+		"userid":       f.me["userid"],
 		"team":         json.Number("7"),
 	}
 	return map[string]any{"id": json.Number(fmt.Sprintf("%d", id))}, nil
@@ -166,6 +167,7 @@ func (f *writeFakeAPI) Upload(_ context.Context, entity string, eid int, approve
 	if !approved.Valid() {
 		return nil, errors.New("invalid approved upload path")
 	}
+	f.attempted = append(f.attempted, filepath.Base(approved.Path()))
 	if f.failUploadOnce {
 		f.failUploadOnce = false
 		return nil, errors.New("upload failed")

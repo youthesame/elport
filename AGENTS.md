@@ -13,7 +13,7 @@ Git-like sync CLI for eLabFTW (single static Go binary, `CGO_ENABLED=0`). **Loca
 
 ## Rules you cannot infer from code alone
 
-- **Tests are authoritative**: update tests first (`internal/**/*_test.go`, `testdata/golden/`, `spec/quint/sync.qnt` → `testdata/quint/`).
+- **Tests are authoritative**: update tests first (`internal/**/*_test.go`, `testdata/golden/`, `spec/lean/` → `testdata/lean/`).
 - **Read [docs/ELABFTW-API.md](docs/ELABFTW-API.md)** before touching HTTP requests, URLs, or body/metadata handling; mocks do not show real eLabFTW quirks.
 - **Live API checks**: use **only** the ephemeral local container on `127.0.0.1` (`testdata/contract/elab-container.sh run go test -v -race -count=1 -run TestLiveContract ./internal/cli`: pinned eLabFTW 6.0.9 + MySQL 8.4 over HTTPS, torn down on exit). Never run live checks against or write to any external instance, the public demo included.
 - **Terminology** (use these exact words; avoid the alternatives):

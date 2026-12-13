@@ -103,52 +103,6 @@ func allowedCommentDirective(text string) bool {
 	return false
 }
 
-func checkQuintSource(relPath, src string) []string {
-	rel := filepath.ToSlash(relPath)
-	var violations []string
-	line := 1
-	inStr := false
-	for i := 0; i < len(src); i++ {
-		ch := src[i]
-		if ch == '\n' {
-			line++
-			continue
-		}
-		if inStr {
-			if ch == '"' {
-				inStr = false
-			}
-			continue
-		}
-		if ch == '"' {
-			inStr = true
-			continue
-		}
-		if ch == '/' && i+1 < len(src) && src[i+1] == '/' {
-			violations = append(violations, fmt.Sprintf("%s:%d: comments are forbidden in Quint files", rel, line))
-			for i < len(src) && src[i] != '\n' {
-				i++
-			}
-			if i < len(src) && src[i] == '\n' {
-				line++
-			}
-			continue
-		}
-		if ch == '/' && i+1 < len(src) && src[i+1] == '*' {
-			violations = append(violations, fmt.Sprintf("%s:%d: comments are forbidden in Quint files", rel, line))
-			i += 2
-			for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
-				if src[i] == '\n' {
-					line++
-				}
-				i++
-			}
-			i++
-		}
-	}
-	return violations
-}
-
 func pkgMatches(pkgDir, root string) bool {
 	return pkgDir == root || strings.HasPrefix(pkgDir, root+"/")
 }
@@ -343,21 +297,13 @@ func TestArchitectureInvariants(t *testing.T) {
 		}
 		rel := filepath.ToSlash(path)
 		if d.IsDir() && rel != "." {
-			if skipTopDirs[rel] {
+			if skipTopDirs[rel] || d.Name() == ".lake" {
 				return filepath.SkipDir
 			}
 			return nil
 		}
 		if strings.HasSuffix(rel, ".go") {
 			allViolations = append(allViolations, checkGoSource(rel, nil)...)
-			return nil
-		}
-		if strings.HasSuffix(rel, ".qnt") {
-			raw, rerr := os.ReadFile(path)
-			if rerr != nil {
-				return rerr
-			}
-			allViolations = append(allViolations, checkQuintSource(rel, string(raw))...)
 		}
 		return nil
 	})
@@ -586,27 +532,6 @@ func TestArchRulesAllowValidCode(t *testing.T) {
 				t.Fatalf("unexpected violations: %v", got)
 			}
 		})
-	}
-}
-
-func TestArchQuintCommentRules(t *testing.T) {
-	if got := checkQuintSource("spec/quint/bad.qnt", "module m {\n  // note\n}\n"); len(got) != 1 || !strings.Contains(got[0], "comments are forbidden in Quint files") {
-		t.Fatalf("expected line comment violation, got %v", got)
-	}
-	if got := checkQuintSource("spec/quint/bad.qnt", "module m {\n  /* block */\n}\n"); len(got) != 1 || !strings.Contains(got[0], "comments are forbidden in Quint files") {
-		t.Fatalf("expected block comment violation, got %v", got)
-	}
-	if got := checkQuintSource("spec/quint/bad.qnt", "module m {\n  pure val s = \"line1\nline2\" // trailing\n}\n"); len(got) != 1 || !strings.Contains(got[0], "comments are forbidden in Quint files") {
-		t.Fatalf("expected comment after multiline string to be rejected, got %v", got)
-	}
-	if got := checkQuintSource("spec/quint/bad.qnt", "module m {\n  pure val s = \"trailing\\\\\" // hidden\n}\n"); len(got) != 1 || !strings.Contains(got[0], "comments are forbidden in Quint files") {
-		t.Fatalf("expected comment after backslash-ending string to be rejected, got %v", got)
-	}
-	if got := checkQuintSource("spec/quint/bad.qnt", "module m {\n  pure val s = \"line1\n\\\" // hidden\n}\n"); len(got) != 1 || !strings.Contains(got[0], "comments are forbidden in Quint files") {
-		t.Fatalf("expected comment after single-backslash-ending multiline string to be rejected, got %v", got)
-	}
-	if got := checkQuintSource("spec/quint/ok.qnt", "module m {\n  pure val u = \"https://e.example/*not-comment*/\"\n  pure val ml = \"line1\n// inside multiline string\nline3\"\n}\n"); len(got) != 0 {
-		t.Fatalf("unexpected violations for string literals: %v", got)
 	}
 }
 

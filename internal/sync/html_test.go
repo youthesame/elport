@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -260,8 +261,8 @@ func TestHTMLPrePatchReGetBlocksConcurrentChangeAndGuardsHold(t *testing.T) {
 		t.Fatalf("initial push: %v", err)
 	}
 
-	cur := copyEntityMap(api.entities["experiments/42"])
-	switched := copyEntityMap(cur)
+	cur := maps.Clone(api.entities["experiments/42"])
+	switched := maps.Clone(cur)
 	switched["content_type"] = 2
 	api.getQueue = []map[string]any{cur, switched}
 	updated := strings.Replace(mustRead(t, docPath), "Initial", "Updated", 1)
@@ -887,8 +888,8 @@ func TestHTMLPhase2SecondMachineOwnerAdoptionAndGuards(t *testing.T) {
 		t.Fatalf("expected HtmlEntityError for owner without --confirm-remote, got %v", err)
 	}
 
-	preDoc := copyEntityMap(api.entities["experiments/70"])
-	regetDoc := copyEntityMap(preDoc)
+	preDoc := maps.Clone(api.entities["experiments/70"])
+	regetDoc := maps.Clone(preDoc)
 	regetDoc["userid"] = json.Number("99")
 	api.getQueue = []map[string]any{preDoc, regetDoc}
 	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: hBT, WorkDir: dir}, &out, &errBuf); !errors.As(err, &htmlErr) {
