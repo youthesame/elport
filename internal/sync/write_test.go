@@ -945,6 +945,9 @@ func TestPushUnchangedConvergedDocumentUsesNoWritesOrUploadsList(t *testing.T) {
 	if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
 		t.Fatalf("initial Push failed: %v", err)
 	}
+	if initCounts := api.callCountsSince(0); initCounts["me"] != 0 {
+		t.Fatalf("plain Markdown creation must not call /users/me, got counts=%v", initCounts)
+	}
 	embedded := make([]any, len(api.uploads["experiments/42"]))
 	for i, u := range api.uploads["experiments/42"] {
 		embedded[i] = u
@@ -964,8 +967,8 @@ func TestPushUnchangedConvergedDocumentUsesNoWritesOrUploadsList(t *testing.T) {
 	}
 	counts := api.callCountsSince(start)
 	total := len(api.calls[start:])
-	if counts["get"] != 1 || counts["me"] > 1 || total != counts["get"]+counts["me"] {
-		t.Fatalf("converged re-push API budget exceeded (want get==1, me<=1, no other calls): total=%d counts=%v", total, counts)
+	if counts["get"] != 1 || counts["me"] != 0 || total != 1 {
+		t.Fatalf("converged re-push API budget exceeded (want get==1, me==0, no other calls): total=%d counts=%v", total, counts)
 	}
 }
 

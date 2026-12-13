@@ -56,12 +56,6 @@ jobs:
       - name: go vet
         run: go vet ./...
 
-      - name: arch & guardrails
-        run: go test -v -run TestArch .
-
-      - name: Lean trace vector replay
-        run: go test -v -run TestLeanTracesReplayAgainstGoSync ./internal/sync
-
       - name: go test (race)
         if: runner.os != 'Windows'
         run: go test -race ./...
@@ -92,6 +86,11 @@ jobs:
         with:
           path: ~/.elan
           key: ${{ runner.os }}-elan-${{ hashFiles('spec/lean/lean-toolchain') }}
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: spec/lean/.lake
+          key: lean-lake-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('spec/lean/lean-toolchain', 'spec/lean/lakefile.toml', 'spec/lean/lake-manifest.json', 'spec/lean/*.lean', 'spec/lean/**/*.lean') }}
 
       - name: install elan
         run: |
@@ -142,9 +141,7 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-          key: goreleaser-go-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            goreleaser-go-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+          key: goreleaser-go-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum') }}
 
       - name: GoReleaser check
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0

@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	gosync "sync"
 	"syscall"
 	"time"
 
@@ -414,16 +415,15 @@ func parseRemoteTarget(raw, explicitEntity, defaultEntity string, c *client.Clie
 
 type lazyAPI struct {
 	init   func() (*client.Client, error)
+	once   gosync.Once
 	client *client.Client
 	err    error
-	done   bool
 }
 
 func (l *lazyAPI) get() (*client.Client, error) {
-	if !l.done {
+	l.once.Do(func() {
 		l.client, l.err = l.init()
-		l.done = true
-	}
+	})
 	return l.client, l.err
 }
 
@@ -563,6 +563,7 @@ type clientCacheKey struct {
 }
 
 type clientCache struct {
+	mu      gosync.Mutex
 	clients map[clientCacheKey]*client.Client
 }
 
@@ -572,6 +573,8 @@ func newClientCache() *clientCache {
 
 func resolveClientCached(data *config.Data, profile, metaProfile string, stderr io.Writer, env Env, cache *clientCache) (string, *client.Client, error) {
 	if cache != nil {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
 		name, baseURL, verifySSL, err := config.BaseTarget(data, profile, metaProfile)
 		if err == nil {
 			key := clientCacheKey{baseURL: baseURL, verifySSL: verifySSL, profile: name, readOnly: data.ReadOnly}
@@ -925,6 +928,26 @@ func runDocOne(ctx context.Context, cmd *Command, docPath string, stdin io.Reade
 	}
 }
 
+const batchReadWorkers = 8
+
+func orderedParallel[T any](n, workers int, run func(int) T, emit func(int, T)) {
+	slots := make(chan struct{}, workers)
+	results := make([]chan T, n)
+	for i := range results {
+		results[i] = make(chan T, 1)
+	}
+	go func() {
+		for i := range n {
+			slots <- struct{}{}
+			go func() { results[i] <- run(i) }()
+		}
+	}()
+	for i := range n {
+		emit(i, <-results[i])
+		<-slots
+	}
+}
+
 func runDocCommand(ctx context.Context, cmd *Command, stdin io.Reader, stdout, stderr io.Writer, env Env) int {
 	cache := newClientCache()
 	if len(cmd.Docs) == 1 {
@@ -953,31 +976,44 @@ func runDocCommand(ctx context.Context, cmd *Command, stdin io.Reader, stdout, s
 	if cmd.Name == "status" {
 		mark = "*"
 	}
+	type docResult struct {
+		summary        string
+		hasSummary     bool
+		err            error
+		capOut, capErr bytes.Buffer
+	}
+	workers := 1
+	if cmd.Name == "status" || cmd.Name == "diff" {
+		workers = batchReadWorkers
+	}
 	counts := map[string]int{}
-	for _, p := range docs {
-		var capOut, capErr bytes.Buffer
-		summary, hasSummary, err := runDocOne(ctx, cmd, p, nil, &capOut, &capErr, env, true, cache)
-		if err != nil {
+	orderedParallel(len(docs), workers, func(i int) *docResult {
+		r := &docResult{}
+		r.summary, r.hasSummary, r.err = runDocOne(ctx, cmd, docs[i], nil, &r.capOut, &r.capErr, env, true, cache)
+		return r
+	}, func(i int, r *docResult) {
+		p := docs[i]
+		if r.err != nil {
 			counts["✗"]++
-			_, _ = fmt.Fprintf(stdout, "✗ %s  %s  %s\n", p, docIdent(p), err.Error())
-		} else if hasSummary {
+			_, _ = fmt.Fprintf(stdout, "✗ %s  %s  %s\n", p, docIdent(p), r.err.Error())
+		} else if r.hasSummary {
 			m := mark
-			if summary == sync.UpToDate {
+			if r.summary == sync.UpToDate {
 				m = "·"
 			}
 			counts[m]++
-			_, _ = fmt.Fprintf(stdout, "%s %s  %s  %s\n", m, p, docIdent(p), summary)
+			_, _ = fmt.Fprintf(stdout, "%s %s  %s  %s\n", m, p, docIdent(p), r.summary)
 		}
-		for _, line := range strings.Split(strings.TrimSuffix(capErr.String(), "\n"), "\n") {
+		for _, line := range strings.Split(strings.TrimSuffix(r.capErr.String(), "\n"), "\n") {
 			if line != "" {
 				_, _ = fmt.Fprintf(stderr, "    %s\n", line)
 			}
 		}
-		if capOut.Len() > 0 && (cmd.Name == "diff" || cmd.DryRun) {
+		if r.capOut.Len() > 0 && (cmd.Name == "diff" || cmd.DryRun) {
 			_, _ = fmt.Fprintf(stdout, "=== %s\n", p)
-			_, _ = io.WriteString(stdout, capOut.String())
+			_, _ = io.WriteString(stdout, r.capOut.String())
 		}
-	}
+	})
 	var tally []string
 	for _, item := range []struct {
 		m string

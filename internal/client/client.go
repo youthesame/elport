@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -71,6 +72,76 @@ type options struct {
 	rootCAs     *x509.CertPool
 	readOnly    bool
 	maxBytes    int64
+	transports  *TransportCache
+}
+
+type TransportCache struct {
+	mu        sync.Mutex
+	key       transportKey
+	transport *http.Transport
+}
+
+type transportKey struct {
+	origin      string
+	verifySSL   bool
+	dialTimeout time.Duration
+	idleTimeout time.Duration
+	rootCAs     *x509.CertPool
+	caFile      string
+	caSum       [sha256.Size]byte
+}
+
+func NewTransportCache() *TransportCache {
+	return &TransportCache{}
+}
+
+func WithTransportCache(cache *TransportCache) Option {
+	return func(o *options) {
+		o.transports = cache
+	}
+}
+
+func (tc *TransportCache) get(origin string, cfg options, verifySSL bool) (*http.Transport, error) {
+	if tc == nil {
+		caFile, caPEM, err := caBundle(cfg, verifySSL)
+		if err != nil {
+			return nil, err
+		}
+		return newTransport(cfg, verifySSL, caFile, caPEM)
+	}
+	var old *http.Transport
+	defer func() {
+		if old != nil {
+			old.CloseIdleConnections()
+		}
+	}()
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	caFile, caPEM, err := caBundle(cfg, verifySSL)
+	if err != nil {
+		old, tc.transport, tc.key = tc.transport, nil, transportKey{}
+		return nil, err
+	}
+	key := transportKey{
+		origin:      origin,
+		verifySSL:   verifySSL,
+		dialTimeout: cfg.dialTimeout,
+		idleTimeout: cfg.idleTimeout,
+		rootCAs:     cfg.rootCAs,
+		caFile:      caFile,
+		caSum:       sha256.Sum256(caPEM),
+	}
+	if tc.transport != nil && tc.key == key {
+		return tc.transport, nil
+	}
+	old, tc.transport, tc.key = tc.transport, nil, transportKey{}
+	t, err := newTransport(cfg, verifySSL, caFile, caPEM)
+	if err != nil {
+		return nil, err
+	}
+	tc.key = key
+	tc.transport = t
+	return t, nil
 }
 
 func WithMaxResponseBytes(limit int64) Option {
@@ -164,31 +235,39 @@ func canonicalHTTPSOrigin(u *url.URL) (string, bool) {
 	return "https://" + net.JoinHostPort(host, port), true
 }
 
-func newTransport(cfg options, verifySSL bool) (*http.Transport, error) {
+func caBundle(cfg options, verifySSL bool) (string, []byte, error) {
+	if cfg.rootCAs != nil || !verifySSL {
+		return "", nil, nil
+	}
+	certFile := os.Getenv("SSL_CERT_FILE")
+	if certFile == "" {
+		certFile = os.Getenv("REQUESTS_CA_BUNDLE")
+	}
+	if certFile == "" {
+		return "", nil, nil
+	}
+	pemBytes, err := os.ReadFile(certFile)
+	if err != nil {
+		return "", nil, fmt.Errorf("read CA bundle: %w", err)
+	}
+	return certFile, pemBytes, nil
+}
+
+func newTransport(cfg options, verifySSL bool, caFile string, caPEM []byte) (*http.Transport, error) {
 	dialer := &net.Dialer{
 		Timeout:   cfg.dialTimeout,
 		KeepAlive: 30 * time.Second,
 	}
 	rootCAs := cfg.rootCAs
-	if rootCAs == nil && verifySSL {
-		certFile := os.Getenv("SSL_CERT_FILE")
-		if certFile == "" {
-			certFile = os.Getenv("REQUESTS_CA_BUNDLE")
+	if caFile != "" {
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
 		}
-		if certFile != "" {
-			pemBytes, err := os.ReadFile(certFile)
-			if err != nil {
-				return nil, fmt.Errorf("read CA bundle: %w", err)
-			}
-			pool, err := x509.SystemCertPool()
-			if err != nil || pool == nil {
-				pool = x509.NewCertPool()
-			}
-			if !pool.AppendCertsFromPEM(pemBytes) {
-				return nil, fmt.Errorf("invalid certificate in CA bundle: %s", certFile)
-			}
-			rootCAs = pool
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("invalid certificate in CA bundle: %s", caFile)
 		}
+		rootCAs = pool
 	}
 	tlsCfg := &tls.Config{
 		InsecureSkipVerify: !verifySSL,
@@ -209,6 +288,7 @@ func newTransport(cfg options, verifySSL bool) (*http.Transport, error) {
 		ResponseHeaderTimeout: cfg.idleTimeout,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          10,
+		MaxIdleConnsPerHost:   10,
 		IdleConnTimeout:       90 * time.Second,
 	}
 	return transport, nil
@@ -234,7 +314,7 @@ func New(baseURL string, apiKey config.APIKey, verifySSL bool, opts ...Option) (
 	for _, opt := range opts {
 		opt(&cfg)
 	}
-	transport, err := newTransport(cfg, verifySSL)
+	transport, err := cfg.transports.get(origin, cfg, verifySSL)
 	if err != nil {
 		return nil, err
 	}
@@ -429,13 +509,10 @@ func (c *Client) doJSON(ctx context.Context, method, path string, query url.Valu
 
 func (c *Client) Me(ctx context.Context) (map[string]any, error) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.identity != nil {
-		res := c.identity
-		c.mu.Unlock()
-		return res, nil
+		return c.identity, nil
 	}
-	c.mu.Unlock()
-
 	_, data, err := c.doJSON(ctx, http.MethodGet, "/users/me", nil, nil)
 	if err != nil {
 		return nil, err
@@ -444,45 +521,30 @@ func (c *Client) Me(ctx context.Context) (map[string]any, error) {
 	if err := decodeJSON(data, &res); err != nil {
 		return nil, err
 	}
-	c.mu.Lock()
 	c.identity = res
-	c.mu.Unlock()
 	return res, nil
 }
 
 func (c *Client) Info(ctx context.Context) (map[string]any, error) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.infoErr != nil {
-		err := c.infoErr
-		c.mu.Unlock()
-		return nil, err
+		return nil, c.infoErr
 	}
 	if c.infoSet {
-		res := c.infoVal
-		c.mu.Unlock()
-		return res, nil
+		return c.infoVal, nil
 	}
-	c.mu.Unlock()
-
 	_, data, err := c.doJSON(ctx, http.MethodGet, "/info", nil, nil)
+	if err == nil {
+		err = decodeJSON(data, &c.infoVal)
+	}
 	if err != nil {
-		c.mu.Lock()
+		c.infoVal = nil
 		c.infoErr = err
-		c.mu.Unlock()
 		return nil, err
 	}
-	var res map[string]any
-	if err := decodeJSON(data, &res); err != nil {
-		c.mu.Lock()
-		c.infoErr = err
-		c.mu.Unlock()
-		return nil, err
-	}
-	c.mu.Lock()
-	c.infoVal = res
 	c.infoSet = true
-	c.mu.Unlock()
-	return res, nil
+	return c.infoVal, nil
 }
 
 func (c *Client) APIKeys(ctx context.Context) ([]map[string]any, error) {
@@ -707,12 +769,10 @@ func (c *Client) AddComment(ctx context.Context, entity string, eid int, text st
 func (c *Client) catalog(ctx context.Context, teamID any, resource string) ([]map[string]any, error) {
 	key := fmt.Sprintf("%v|%s", teamID, resource)
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if cached, ok := c.catalogs[key]; ok {
-		c.mu.Unlock()
 		return cached, nil
 	}
-	c.mu.Unlock()
-
 	_, data, err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/teams/%v/%s", teamID, resource), nil, nil)
 	if err != nil {
 		return nil, err
@@ -721,9 +781,7 @@ func (c *Client) catalog(ctx context.Context, teamID any, resource string) ([]ma
 	if err := decodeJSON(data, &res); err != nil {
 		return nil, err
 	}
-	c.mu.Lock()
 	c.catalogs[key] = res
-	c.mu.Unlock()
 	return res, nil
 }
 

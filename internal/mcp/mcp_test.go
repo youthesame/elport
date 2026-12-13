@@ -10,12 +10,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	gosync "sync"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
@@ -576,5 +578,74 @@ func TestRunWritesOnlyJSONRPCToStdout(t *testing.T) {
 	<-done
 	if !strings.Contains(out.String(), `"list_entities"`) || !strings.Contains(out.String(), "elport login") {
 		t.Fatalf("missing tools/list or login hint: %s", out.String())
+	}
+}
+
+func TestToolCallsReuseTLSConnectionButResolveCredentialsEachCall(t *testing.T) {
+	setHome(t)
+	var newConns atomic.Int32
+	var accepted atomic.Value
+	accepted.Store("5-mcp-key")
+	var authMu gosync.Mutex
+	var auths []string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authMu.Lock()
+		auths = append(auths, r.Header.Get("Authorization"))
+		authMu.Unlock()
+		if r.Header.Get("Authorization") != accepted.Load().(string) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path != "/api/v2/experiments" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	f := &fakeELab{srv: srv}
+	kr := &memKeyring{}
+	login(t, f, kr)
+	cs := connect(t, f, kr)
+	lastAuth := func() string {
+		authMu.Lock()
+		defer authMu.Unlock()
+		return auths[len(auths)-1]
+	}
+
+	for range 2 {
+		if res := call(t, cs, "list_entities", nil); res.IsError {
+			t.Fatalf("list_entities: %q", texts(res))
+		}
+	}
+	accepted.Store("6-rotated-key")
+	if err := config.Login("lab", srv.URL, config.NewAPIKey("6-rotated-key"), kr, nil); err != nil {
+		t.Fatal(err)
+	}
+	if res := call(t, cs, "list_entities", nil); res.IsError || lastAuth() != "6-rotated-key" {
+		t.Fatalf("rotated key must apply on the next call: err=%v auth=%q %q", res.IsError, lastAuth(), texts(res))
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("consecutive tool calls must reuse one TLS connection, got %d new connections", got)
+	}
+
+	if _, err := config.Logout("lab", kr); err != nil {
+		t.Fatal(err)
+	}
+	authMu.Lock()
+	before := len(auths)
+	authMu.Unlock()
+	res := call(t, cs, "list_entities", nil)
+	authMu.Lock()
+	after := len(auths)
+	authMu.Unlock()
+	if !res.IsError || !strings.Contains(texts(res), "elport login") || after != before {
+		t.Fatalf("logout must take effect on the next call without reaching the server: err=%v requests=%d->%d %q", res.IsError, before, after, texts(res))
 	}
 }

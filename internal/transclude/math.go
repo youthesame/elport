@@ -16,21 +16,99 @@ func isBackslashEscaped(s string, pos int) bool {
 	return count%2 == 1
 }
 
-func hasBlankLineBetween(s string, start, end int) bool {
-	lineBlank := false
-	for i := start; i < end; i++ {
-		if s[i] == '\n' {
-			if lineBlank {
+type blankLineScanner struct {
+	s         string
+	pos       int
+	lineBlank bool
+}
+
+func (b *blankLineScanner) reaches(end int) bool {
+	for ; b.pos < end; b.pos++ {
+		switch b.s[b.pos] {
+		case '\n':
+			if b.lineBlank {
 				return true
 			}
-			lineBlank = true
-			continue
-		}
-		if s[i] != ' ' && s[i] != '\t' && s[i] != '\r' {
-			lineBlank = false
+			b.lineBlank = true
+		case ' ', '\t', '\r':
+		default:
+			b.lineBlank = false
 		}
 	}
 	return false
+}
+
+type nextIndex struct {
+	s        string
+	find     func(string, int) int
+	from, at int
+}
+
+func newNextIndex(s string, find func(string) int) *nextIndex {
+	return &nextIndex{s: s, find: func(t string, pos int) int {
+		i := find(t[pos:])
+		if i < 0 {
+			return -1
+		}
+		return pos + i
+	}, from: len(s) + 1}
+}
+
+func newUnescapedIndex(s, seq string) *nextIndex {
+	return &nextIndex{s: s, find: func(t string, pos int) int {
+		for pos < len(t) {
+			i := strings.Index(t[pos:], seq)
+			if i < 0 {
+				return -1
+			}
+			at := pos + i
+			if !isBackslashEscaped(t, at) {
+				return at
+			}
+			pos = at + 1
+		}
+		return -1
+	}, from: len(s) + 1}
+}
+
+func (n *nextIndex) after(pos int) int {
+	if pos < n.from || (n.at >= 0 && pos > n.at) {
+		n.from = pos
+		n.at = n.find(n.s, pos)
+	}
+	return n.at
+}
+
+type nextBlankLine struct {
+	s               string
+	from, open, end int
+}
+
+func (n *nextBlankLine) after(pos int) int {
+	if pos < n.from || (n.end >= 0 && pos > n.open) {
+		n.from = pos
+		scan := blankLineScanner{s: n.s, pos: pos}
+		n.end, n.open = -1, -1
+		if scan.reaches(len(n.s)) {
+			n.end = scan.pos
+			n.open = strings.LastIndexByte(n.s[:scan.pos], '\n')
+		}
+	}
+	return n.end
+}
+
+type mathScanner struct {
+	s      string
+	closes map[string]*nextIndex
+	blank  nextBlankLine
+}
+
+func newMathScanner(s string) *mathScanner {
+	m := &mathScanner{s: s, closes: map[string]*nextIndex{}, blank: nextBlankLine{s: s, from: len(s) + 1}}
+	for _, seq := range []string{"$", "$$", `\)`, `\]`} {
+		m.closes[seq] = newUnescapedIndex(s, seq)
+	}
+	return m
 }
 
 func advanceTeXEscape(s string, pos int) int {
@@ -47,14 +125,25 @@ func advanceTeXEscape(s string, pos int) int {
 	return pos + 2
 }
 
-func findMathEnd(s string, start int, closeSeq string, allowBlankLine bool) int {
+func (m *mathScanner) findMathEnd(start int, closeSeq string, allowBlankLine bool) int {
+	s := m.s
+	next := m.closes[closeSeq].after(start)
+	if next < 0 {
+		return -1
+	}
+	if !allowBlankLine {
+		if blank := m.blank.after(start); blank >= 0 && blank < next {
+			return -1
+		}
+	}
+	blank := blankLineScanner{s: s, pos: start}
 	braces := 0
 	i := start
 	for i < len(s) {
-		if !allowBlankLine && s[i] == '\n' && hasBlankLineBetween(s, start, i+1) {
+		if !allowBlankLine && s[i] == '\n' && blank.reaches(i+1) {
 			return -1
 		}
-		if braces == 0 && i+len(closeSeq) <= len(s) && s[i:i+len(closeSeq)] == closeSeq {
+		if braces == 0 && strings.HasPrefix(s[i:], closeSeq) {
 			if closeSeq == "$" && i == start {
 				return -1
 			}
@@ -88,7 +177,12 @@ func maskReferenceDestinations(text, baseMask string) string {
 }
 
 func ScanMath(text string) ([]MathSpan, []int) {
-	m := maskReferenceDestinations(text, masked(text))
+	return scanMathWithMask(text, masked(text))
+}
+
+func scanMathWithMask(text, baseMask string) ([]MathSpan, []int) {
+	m := maskReferenceDestinations(text, baseMask)
+	ms := newMathScanner(m)
 	var spans []MathSpan
 	var escapedDollars []int
 	pos := 0
@@ -101,7 +195,7 @@ func ScanMath(text string) ([]MathSpan, []int) {
 				continue
 			}
 			if next == '[' {
-				if closeIdx := findMathEnd(m, pos+2, `\]`, true); closeIdx >= 0 {
+				if closeIdx := ms.findMathEnd(pos+2, `\]`, true); closeIdx >= 0 {
 					spans = append(spans, MathSpan{Start: pos, End: closeIdx + 2, Display: true})
 					pos = closeIdx + 2
 					continue
@@ -110,7 +204,7 @@ func ScanMath(text string) ([]MathSpan, []int) {
 				continue
 			}
 			if next == '(' {
-				if closeIdx := findMathEnd(m, pos+2, `\)`, false); closeIdx >= 0 {
+				if closeIdx := ms.findMathEnd(pos+2, `\)`, false); closeIdx >= 0 {
 					spans = append(spans, MathSpan{Start: pos, End: closeIdx + 2, Display: false})
 					pos = closeIdx + 2
 					continue
@@ -121,7 +215,7 @@ func ScanMath(text string) ([]MathSpan, []int) {
 		}
 		if m[pos] == '$' && !isBackslashEscaped(m, pos) {
 			if pos+1 < len(m) && m[pos+1] == '$' {
-				if closeIdx := findMathEnd(m, pos+2, "$$", true); closeIdx >= 0 {
+				if closeIdx := ms.findMathEnd(pos+2, "$$", true); closeIdx >= 0 {
 					spans = append(spans, MathSpan{Start: pos, End: closeIdx + 2, Display: true})
 					pos = closeIdx + 2
 					continue
@@ -129,7 +223,7 @@ func ScanMath(text string) ([]MathSpan, []int) {
 				pos += 2
 				continue
 			}
-			if closeIdx := findMathEnd(m, pos+1, "$", false); closeIdx >= 0 {
+			if closeIdx := ms.findMathEnd(pos+1, "$", false); closeIdx >= 0 {
 				spans = append(spans, MathSpan{Start: pos, End: closeIdx + 1, Display: false})
 				pos = closeIdx + 1
 				continue
@@ -142,7 +236,7 @@ func ScanMath(text string) ([]MathSpan, []int) {
 
 func maskedWithMath(text string) string {
 	m := masked(text)
-	spans, _ := ScanMath(text)
+	spans, _ := scanMathWithMask(text, m)
 	if len(spans) == 0 {
 		return m
 	}

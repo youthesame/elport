@@ -388,10 +388,6 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 		return "", err
 	}
 
-	identity, err := api.Me(ctx)
-	if err != nil {
-		return "", err
-	}
 	edited := EditedMeta(meta, saved)
 	remoteDoc := map[string]any{}
 	if remote != nil {
@@ -401,8 +397,20 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 		}
 	}
 
+	isRegHTML := IsRegisteredHTML(saved)
+	pp, hasPP := PendingPublish(saved)
 	team := remoteDoc["team"]
-	if team == nil || fmt.Sprint(team) == "" || fmt.Sprint(team) == "0" {
+	teamMissing := team == nil || fmt.Sprint(team) == "" || fmt.Sprint(team) == "0"
+	identity := map[string]any{}
+	if (teamMissing && (edited["category"] != nil || edited["status"] != nil)) ||
+		hasPP || isRegHTML || wantHTML || IsHTML(remoteDoc) ||
+		edited["read"] != nil || edited["write"] != nil {
+		identity, err = api.Me(ctx)
+		if err != nil {
+			return "", err
+		}
+	}
+	if teamMissing {
 		team = identity["team"]
 	}
 
@@ -438,8 +446,6 @@ func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts P
 	savedRemoteBase := RemoteBody(strField(saved, "remote_base"))
 	curCT := remoteContentType(remoteDoc)
 	hasBase := HasBase(saved)
-	isRegHTML := IsRegisteredHTML(saved)
-	pp, hasPP := PendingPublish(saved)
 	if truthyField(remoteDoc, "locked") {
 		return "", fmt.Errorf("%s/%d is locked; unlock it in the Web UI to push (--force does not override a lock)", doc.Entity, doc.ID)
 	}

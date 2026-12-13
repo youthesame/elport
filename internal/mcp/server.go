@@ -40,7 +40,8 @@ type Options struct {
 }
 
 type server struct {
-	opts Options
+	opts       Options
+	transports *client.TransportCache
 }
 
 type session struct {
@@ -63,7 +64,7 @@ func NewServer(opts Options) *sdk.Server {
 		Instructions: instructions,
 		Logger:       slog.New(slog.DiscardHandler),
 	})
-	s := &server{opts: opts}
+	s := &server{opts: opts, transports: client.NewTransportCache()}
 	addTool(srv, s, "list_entities", "List eLabFTW Entities", listDescription, listSchema(), s.listEntities)
 	addTool(srv, s, "view_entity", "View an eLabFTW Entity", viewDescription, targetSchema(nil), s.viewEntity)
 	addTool(srv, s, "get_attachment", "Get one Attachment", attachmentDescription, targetSchema(map[string]any{
@@ -124,7 +125,7 @@ func (s *server) connect() (*session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("elport has no usable eLabFTW login (%v); run `elport login` or `elport mcp install` in a terminal, then retry", err)
 	}
-	opts := append(slices.Clip(s.opts.ClientOpts), client.WithReadOnly(true), client.WithMaxResponseBytes(maxResponseBytes))
+	opts := append(slices.Clip(s.opts.ClientOpts), client.WithReadOnly(true), client.WithMaxResponseBytes(maxResponseBytes), client.WithTransportCache(s.transports))
 	c, err := client.New(baseURL, key, verifySSL, opts...)
 	if err != nil {
 		return nil, err
