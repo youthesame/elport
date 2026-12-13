@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -347,4 +348,132 @@ func TestClientUploadRefusesPostApprovalSymlinkSwap(t *testing.T) {
 	if uploaded {
 		t.Fatal("server must not receive any upload request after symlink swap")
 	}
+}
+
+func TestClientConcurrentCacheMissesShareOneRequest(t *testing.T) {
+	var meCalls, infoCalls, catCalls, statusCalls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(20 * time.Millisecond)
+		switch r.URL.Path {
+		case "/api/v2/users/me":
+			meCalls.Add(1)
+			_, _ = w.Write([]byte(`{"userid":7,"team":3}`))
+		case "/api/v2/info":
+			infoCalls.Add(1)
+			_, _ = w.Write([]byte(`{"elabftw_version":"6.0.9"}`))
+		case "/api/v2/teams/3/experiments_categories":
+			catCalls.Add(1)
+			_, _ = w.Write([]byte(`[{"id":1,"title":"A"}]`))
+		case "/api/v2/teams/3/experiments_status":
+			statusCalls.Add(1)
+			_, _ = w.Write([]byte(`[{"id":2,"title":"Running"}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := tlsClientForServer(t, srv, "1-key")
+	ctx := context.Background()
+	start := make(chan struct{})
+	errs := make(chan error, 16)
+	for range 16 {
+		go func() {
+			<-start
+			_, err1 := c.Me(ctx)
+			_, err2 := c.Info(ctx)
+			_, err3 := c.Categories(ctx, 3, "experiments")
+			_, err4 := c.Statuses(ctx, 3, "experiments")
+			errs <- errors.Join(err1, err2, err3, err4)
+		}()
+	}
+	close(start)
+	for range 16 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, n := range map[string]int32{"me": meCalls.Load(), "info": infoCalls.Load(), "categories": catCalls.Load(), "statuses": statusCalls.Load()} {
+		if n != 1 {
+			t.Errorf("%s requests = %d, want 1 across concurrent callers", name, n)
+		}
+	}
+}
+
+func TestTransportCacheReusesConnectionsUntilTrustInputsChange(t *testing.T) {
+	var newConns atomic.Int32
+	closed := make(chan struct{}, 4)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"elabftw_version":"6.0.9"}`))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			newConns.Add(1)
+		case http.StateClosed:
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSL_CERT_FILE", caPath)
+	cache := client.NewTransportCache()
+	info := func(key string, extra ...client.Option) error {
+		opts := append([]client.Option{client.WithTransportCache(cache)}, extra...)
+		c, err := client.New(srv.URL, config.NewAPIKey(key), true, opts...)
+		if err != nil {
+			return err
+		}
+		_, err = c.Info(context.Background())
+		return err
+	}
+	waitClosed := func(step string) {
+		t.Helper()
+		select {
+		case <-closed:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: evicted transport did not close its idle connection", step)
+		}
+	}
+	for _, key := range []string{"1-a", "2-b", "3-c"} {
+		if err := info(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("clients sharing a TransportCache opened %d connections, want 1", got)
+	}
+	if err := info("1-a", client.WithTimeouts(2*time.Second, time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	waitClosed("key replacement")
+	if err := os.WriteFile(caPath, []byte("not a certificate"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := info("1-a"); err == nil || !strings.Contains(err.Error(), "invalid certificate in CA bundle") {
+		t.Fatalf("changed CA bundle must be re-read instead of reusing the cached transport, got %v", err)
+	}
+	waitClosed("invalid CA bundle")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := info("1-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(caPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := info("1-a"); err == nil || !strings.Contains(err.Error(), "read CA bundle") {
+		t.Fatalf("missing CA bundle must fail and evict cached transport, got %v", err)
+	}
+	waitClosed("missing CA bundle")
 }

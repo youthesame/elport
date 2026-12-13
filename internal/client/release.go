@@ -43,7 +43,7 @@ func NewReleaseClient(baseURL string, opts ...Option) (*ReleaseClient, error) {
 	for _, opt := range opts {
 		opt(&cfg)
 	}
-	transport, err := newTransport(cfg, true)
+	transport, err := cfg.transports.get(origin, cfg, true)
 	if err != nil {
 		return nil, err
 	}
