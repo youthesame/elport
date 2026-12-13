@@ -540,3 +540,317 @@ func TestHTMLTagScanUnclosedQuotesMaskPrecedenceAndRawTextRecovery(t *testing.T)
 		t.Fatalf("repeated unclosed <script must leave trailing ref intact, got %+v", refsScript)
 	}
 }
+
+func TestAngleDestinationCrossesNewlineButMarkdownOpenerDoesNot(t *testing.T) {
+	angle := transclude.Extract("[label\nline2](<fig.png>)\n")
+	if len(angle) != 1 || angle[0].Path != "fig.png" || angle[0].Kind != "angle" || angle[0].Start != 14 || angle[0].End != 23 {
+		t.Fatalf("angle link across newline = %+v, want fig.png angle [14,23)", angle)
+	}
+	if refs := transclude.Extract("[label\nline2](fig.png)\n"); len(refs) != 0 {
+		t.Fatalf("markdown link label must not cross newline, got %+v", refs)
+	}
+	mixed := transclude.Extract("![a\nb](<x.png>) [c](d.png)\n")
+	if len(mixed) != 2 || mixed[0].Path != "x.png" || mixed[0].Kind != "angle" || mixed[1].Path != "d.png" || mixed[1].Kind != "markdown" {
+		t.Fatalf("mixed angle and markdown = %+v", mixed)
+	}
+	many := strings.Repeat("[a ", 500) + "[ok](<fig.png>) " + strings.Repeat("[b\n", 500) + "![img](d.png)\n"
+	got := transclude.Extract(many)
+	if len(got) != 2 || got[0].Path != "fig.png" || got[1].Path != "d.png" {
+		t.Fatalf("unclosed openers before links = %+v", got)
+	}
+	if transclude.HasRawHTML("[label\nline2](<fig.png>)\n" + strings.Repeat("[x ", 500)) {
+		t.Fatal("angle destination must not count as raw HTML")
+	}
+	if !transclude.HasRawHTML(strings.Repeat("[x ", 500) + "<b>bold</b>\n") {
+		t.Fatal("raw HTML after unclosed openers must be detected")
+	}
+}
+
+func TestScanMathTeXEscapesAndBlankLineStops(t *testing.T) {
+	cases := []struct {
+		in    string
+		spans []transclude.MathSpan
+		esc   []int
+	}{
+		{"\\$5 $a$", []transclude.MathSpan{{Start: 4, End: 7}}, []int{0}},
+		{"\\\\$x$", []transclude.MathSpan{{Start: 2, End: 5}}, nil},
+		{"$\\alpha$", []transclude.MathSpan{{Start: 0, End: 8}}, nil},
+		{"$\\$x$", []transclude.MathSpan{{Start: 0, End: 5}}, nil},
+		{"${a$}$", []transclude.MathSpan{{Start: 0, End: 6}}, nil},
+		{"$a\\\nb$", []transclude.MathSpan{{Start: 0, End: 6}}, nil},
+		{"$a\\\n\nb$", nil, nil},
+		{"$a\\\n \nb$", nil, nil},
+		{"$\\alpha\n\nb$", nil, nil},
+		{"$a\nb$", []transclude.MathSpan{{Start: 0, End: 5}}, nil},
+		{"$a\nb\nc\nd$", []transclude.MathSpan{{Start: 0, End: 9}}, nil},
+		{"$a\nb\n\nc$", nil, nil},
+		{"$a\n  \t\nb$", nil, nil},
+		{"$a\n \r\nb$", nil, nil},
+		{"\\(a\n\nb\\)", nil, nil},
+		{"\\(a\nb\\)", []transclude.MathSpan{{Start: 0, End: 7}}, nil},
+		{"\\[a\n\nb\\]", []transclude.MathSpan{{Start: 0, End: 8, Display: true}}, nil},
+		{"$$a\n\nb$$", []transclude.MathSpan{{Start: 0, End: 8, Display: true}}, nil},
+		{"$a\n\n$b$", []transclude.MathSpan{{Start: 4, End: 7}}, nil},
+		{"\\( \\( \\( x \\)", []transclude.MathSpan{{Start: 0, End: 13}}, nil},
+		{"\\( { \\( x \\)", []transclude.MathSpan{{Start: 5, End: 12}}, nil},
+		{"${ ${ $x$", []transclude.MathSpan{{Start: 6, End: 9}}, nil},
+		{"$$a \\$$$", []transclude.MathSpan{{Start: 0, End: 8, Display: true}}, nil},
+		{"\\(x\\\\)", nil, nil},
+	}
+	for _, tc := range cases {
+		spans, esc := transclude.ScanMath(tc.in)
+		if !reflect.DeepEqual(spans, tc.spans) || !reflect.DeepEqual(esc, tc.esc) {
+			t.Errorf("ScanMath(%q) = %+v %v, want %+v %v", tc.in, spans, esc, tc.spans, tc.esc)
+		}
+	}
+	long := "$" + strings.Repeat("a b\n", 2000) + "$"
+	if spans, _ := transclude.ScanMath(long); len(spans) != 1 || spans[0].End != len(long) {
+		t.Fatalf("multi-line inline math without blank line = %+v", spans)
+	}
+	stopped := "$" + strings.Repeat("a b\n", 2000) + "\n$"
+	if spans, _ := transclude.ScanMath(stopped); len(spans) != 0 {
+		t.Fatalf("inline math must stop at blank line, got %+v", spans)
+	}
+}
+
+func TestResolveNonStrictSymlinkDotDotDanglingAndMissingLeaf(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	otherSub := filepath.Join(root, "other", "sub")
+	for _, d := range []string{work, otherSub, filepath.Join(work, ".secret")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{filepath.Join(work, "secret.csv"), filepath.Join(root, "other", "secret.csv"), filepath.Join(work, ".secret", "data.csv")} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	links := map[string]string{
+		"link":   otherSub,
+		"dangle": filepath.Join(work, "nowhere"),
+		"alias":  filepath.Join(work, ".secret", "data.csv"),
+	}
+	for name, target := range links {
+		if err := os.Symlink(target, filepath.Join(work, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realWork := filepath.Join(realRoot, "work")
+	sep := string(filepath.Separator)
+	cases := []struct {
+		in, want string
+	}{
+		{work + sep + "link" + sep + ".." + sep + "secret.csv", filepath.Join(realRoot, "other", "secret.csv")},
+		{work + "/link/x/../../a", filepath.Join(realRoot, "other", "a")},
+		{filepath.Join(work, "dangle"), filepath.Join(realWork, "dangle")},
+		{filepath.Join(work, "dangle", "x.csv"), filepath.Join(realWork, "dangle", "x.csv")},
+		{filepath.Join(work, "missing.csv"), filepath.Join(realWork, "missing.csv")},
+		{work + sep + "missing" + sep + ".." + sep + "secret.csv", filepath.Join(realWork, "secret.csv")},
+		{filepath.Join(work, "alias"), filepath.Join(realWork, ".secret", "data.csv")},
+		{filepath.Join(work, "link", "deep", "missing.csv"), filepath.Join(realRoot, "other", "sub", "deep", "missing.csv")},
+		{work + sep + "." + sep + "secret.csv", filepath.Join(realWork, "secret.csv")},
+		{work + "//secret.csv", filepath.Join(realWork, "secret.csv")},
+		{work + sep + "link" + sep + ".." + sep + ".." + sep + "work" + sep + "x", filepath.Join(realRoot, "work", "x")},
+	}
+	for _, tc := range cases {
+		if got := transclude.ResolveNonStrict(tc.in); got != tc.want {
+			t.Errorf("ResolveNonStrict(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	t.Chdir(work)
+	if got, want := transclude.ResolveNonStrict("link/../secret.csv"), filepath.Join(realRoot, "other", "secret.csv"); got != want {
+		t.Errorf("relative link/../secret.csv = %q, want %q", got, want)
+	}
+	if got, want := transclude.ResolveNonStrict("missing.csv"), filepath.Join(realWork, "missing.csv"); got != want {
+		t.Errorf("relative missing.csv = %q, want %q", got, want)
+	}
+
+	if transclude.ExposesHidden(work, "link/../secret.csv", filepath.Join(realRoot, "other", "secret.csv")) {
+		t.Error("link/../secret.csv must not be hidden")
+	}
+	if !transclude.ExposesHidden(work, ".secret/data.csv", filepath.Join(realWork, ".secret", "data.csv")) {
+		t.Error(".secret/data.csv as written must be hidden")
+	}
+	if !transclude.ExposesHidden(work, "alias", filepath.Join(realWork, ".secret", "data.csv")) {
+		t.Error("symlink resolving into .secret must be hidden")
+	}
+	var warn bytes.Buffer
+	refs, err := transclude.Plan("[a](link/../secret.csv) [b](alias) [c](dangle)\n", work, nil, &warn)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	want := []string{filepath.Join(realRoot, "other", "secret.csv"), "", ""}
+	if len(refs) != len(want) {
+		t.Fatalf("Plan refs = %+v", refs)
+	}
+	for i, w := range want {
+		if refs[i].File != w {
+			t.Errorf("ref %d File = %q, want %q", i, refs[i].File, w)
+		}
+	}
+	if !strings.Contains(warn.String(), "(hidden path): alias") || !strings.Contains(warn.String(), "(no such file): dangle") {
+		t.Errorf("warnings = %q", warn.String())
+	}
+}
+
+func benchDocument(sections int) string {
+	var b strings.Builder
+	b.WriteString("---\ntitle: bench\n---\n")
+	for i := range sections {
+		b.WriteString("## Section ")
+		b.WriteString(strings.Repeat("x", i%7))
+		b.WriteString("\n\nSome text with `inline code` and $E = mc^2$ plus \\(a_{[1]}\\) and a [link](data.csv) and ![fig](fig.png \"Figure\").\n")
+		b.WriteString("Another line with <b>html</b> and [angle](<fig.png>) and **bold** text [ref][1] and a price \\$10.\n\n")
+		b.WriteString("```python\nprint('[not](a.png)')\n```\n\n")
+		b.WriteString("$$\n\\int_0^1 f(x)\\,dx\n$$\n\n<!-- comment [x](y.png) -->\n\n")
+	}
+	return b.String()
+}
+
+func benchDir(b *testing.B) string {
+	dir := b.TempDir()
+	for _, name := range []string{"data.csv", "fig.png"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func mismatchedBackticks(n int) string {
+	var b strings.Builder
+	for k := 1; k <= n; k++ {
+		b.WriteString(strings.Repeat("`", k))
+		b.WriteString(" word ")
+	}
+	return b.String()
+}
+
+func BenchmarkExtractDocument(b *testing.B) {
+	doc := benchDocument(200)
+	for b.Loop() {
+		transclude.Extract(doc)
+	}
+}
+
+func BenchmarkHasRawHTMLDocument(b *testing.B) {
+	doc := benchDocument(200)
+	for b.Loop() {
+		transclude.HasRawHTML(doc)
+	}
+}
+
+func BenchmarkPlanDocument(b *testing.B) {
+	doc := benchDocument(200)
+	dir := benchDir(b)
+	for b.Loop() {
+		if _, err := transclude.Plan(doc, dir, nil, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkPlanHTMLDocument(b *testing.B) {
+	doc := benchDocument(200)
+	dir := benchDir(b)
+	for b.Loop() {
+		if _, err := transclude.PlanHTML(doc, dir, nil, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkScanMathUnclosedDollarManyLines(b *testing.B) {
+	doc := "${" + strings.Repeat("a b c d\n", 4000) + "$"
+	for b.Loop() {
+		transclude.ScanMath(doc)
+	}
+}
+
+func BenchmarkScanMathManyUnclosedOpeners(b *testing.B) {
+	doc := strings.Repeat("\\( a \\[ b $$ c\n", 2000) + "\n" + strings.Repeat("x \\(", 2000) + "\\\\)\n\n\\)"
+	for b.Loop() {
+		transclude.ScanMath(doc)
+	}
+}
+
+func BenchmarkExtractUnclosedBracketsLongLine(b *testing.B) {
+	doc := strings.Repeat("[a ![b ", 8000) + "\n"
+	for b.Loop() {
+		transclude.Extract(doc)
+	}
+}
+
+func BenchmarkExtractUnclosedBracketsAcrossLines(b *testing.B) {
+	doc := strings.Repeat("[a\n", 16000) + "]"
+	for b.Loop() {
+		transclude.Extract(doc)
+	}
+}
+
+func BenchmarkHasRawHTMLUnclosedBrackets(b *testing.B) {
+	doc := strings.Repeat("[a ![b ", 8000) + "\n" + strings.Repeat("[a\n", 16000) + "]"
+	for b.Loop() {
+		transclude.HasRawHTML(doc)
+	}
+}
+
+func BenchmarkExtractMismatchedBackticks(b *testing.B) {
+	doc := mismatchedBackticks(300)
+	for b.Loop() {
+		transclude.Extract(doc)
+	}
+}
+
+func BenchmarkHasRawHTMLMismatchedBackticks(b *testing.B) {
+	doc := mismatchedBackticks(300)
+	for b.Loop() {
+		transclude.HasRawHTML(doc)
+	}
+}
+
+func BenchmarkResolveNonStrictDeepPath(b *testing.B) {
+	dir := b.TempDir()
+	deep := filepath.Join(dir, "a", "b", "c", "d", "e", "f", "g", "h")
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		b.Fatal(err)
+	}
+	file := filepath.Join(deep, "data.csv")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	for b.Loop() {
+		transclude.ResolveNonStrict(file)
+	}
+}
+
+func BenchmarkPlanManyReferences(b *testing.B) {
+	dir := b.TempDir()
+	sub := filepath.Join(dir, "data", "raw", "2026")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		b.Fatal(err)
+	}
+	var doc strings.Builder
+	for i := range 50 {
+		name := "f" + strings.Repeat("x", i) + ".csv"
+		if err := os.WriteFile(filepath.Join(sub, name), []byte("x"), 0o644); err != nil {
+			b.Fatal(err)
+		}
+		doc.WriteString("[d](data/raw/2026/" + name + ")\n")
+	}
+	text := doc.String()
+	for b.Loop() {
+		if _, err := transclude.Plan(text, dir, nil, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

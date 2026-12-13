@@ -225,6 +225,57 @@ func findFenceEnd(s string, f fenceOpen) int {
 	return len(s)
 }
 
+func findClosingTicks(s string, cur, limit, nTicks int) (int, int) {
+	for cur < limit {
+		if s[cur] == '\n' {
+			k := cur + 1
+			for k < limit && (s[k] == ' ' || s[k] == '\t') {
+				k++
+			}
+			if k < limit && s[k] == '\n' {
+				return -1, cur
+			}
+		}
+		if s[cur] == '`' && (cur == 0 || s[cur-1] != '`') {
+			cStart := cur
+			for cur < limit && s[cur] == '`' {
+				cur++
+			}
+			if cur-cStart == nTicks {
+				return cur, cur
+			}
+			continue
+		}
+		cur++
+	}
+	return -1, limit
+}
+
+func firstPairedTicks(s string, from, stop int) (byteSpan, bool) {
+	var runs []byteSpan
+	for cur := from; cur < stop; {
+		if s[cur] != '`' {
+			cur++
+			continue
+		}
+		start := cur
+		for cur < stop && s[cur] == '`' {
+			cur++
+		}
+		runs = append(runs, byteSpan{start: start, end: cur})
+	}
+	best := byteSpan{start: -1}
+	nextOfLen := map[int]int{}
+	for j := len(runs) - 1; j >= 0; j-- {
+		n := runs[j].end - runs[j].start
+		if k, ok := nextOfLen[n]; ok {
+			best = byteSpan{start: runs[j].start, end: runs[k].end}
+		}
+		nextOfLen[n] = j
+	}
+	return best, best.start >= 0
+}
+
 func findNextCodeSpan(s string, from, limit int) (byteSpan, bool) {
 	if limit > len(s) {
 		limit = len(s)
@@ -243,35 +294,14 @@ func findNextCodeSpan(s string, from, limit int) (byteSpan, bool) {
 		for pos < limit && s[pos] == '`' {
 			pos++
 		}
-		nTicks := pos - runStart
-		cur := pos
-		found := -1
-		for cur < limit {
-			if s[cur] == '\n' {
-				k := cur + 1
-				for k < limit && (s[k] == ' ' || s[k] == '\t') {
-					k++
-				}
-				if k < limit && s[k] == '\n' {
-					break
-				}
-			}
-			if s[cur] == '`' && (cur == 0 || s[cur-1] != '`') {
-				cStart := cur
-				for cur < limit && s[cur] == '`' {
-					cur++
-				}
-				if cur-cStart == nTicks {
-					found = cur
-					break
-				}
-				continue
-			}
-			cur++
-		}
+		found, stop := findClosingTicks(s, pos, limit, pos-runStart)
 		if found >= 0 {
 			return byteSpan{start: runStart, end: found}, true
 		}
+		if sp, ok := firstPairedTicks(s, pos, stop); ok {
+			return sp, true
+		}
+		pos = stop
 	}
 	return byteSpan{}, false
 }
@@ -400,22 +430,8 @@ func skipPySpaces(s string, pos int) int {
 	return pos
 }
 
-func matchAngleDestinationAt(s string, start int) (angleMatch, bool) {
-	pos := start
-	if pos < len(s) && s[pos] == '!' {
-		pos++
-	}
-	if pos >= len(s) || s[pos] != '[' {
-		return angleMatch{}, false
-	}
-	if pos > 0 && s[pos-1] == '\\' {
-		return angleMatch{}, false
-	}
-	closeBracket := strings.IndexByte(s[pos+1:], ']')
-	if closeBracket < 0 {
-		return angleMatch{}, false
-	}
-	pos = pos + 1 + closeBracket + 1
+func matchAngleDestinationAt(s string, start, closeBracket int) (angleMatch, bool) {
+	pos := closeBracket + 1
 	if pos >= len(s) || s[pos] != '(' {
 		return angleMatch{}, false
 	}
@@ -453,24 +469,39 @@ func matchAngleDestinationAt(s string, start int) (angleMatch, bool) {
 	}, true
 }
 
+func linkOpenerBracket(s string, pos int) int {
+	if s[pos] == '!' && pos+1 < len(s) && s[pos+1] == '[' {
+		return pos + 1
+	}
+	if s[pos] == '[' && (pos == 0 || s[pos-1] != '\\') {
+		return pos
+	}
+	return -1
+}
+
 func findAllAngleDestinations(s string) []angleMatch {
 	var out []angleMatch
-	pos := 0
-	for pos < len(s) {
-		if s[pos] == '!' && pos+1 < len(s) && s[pos+1] == '[' {
-			if m, ok := matchAngleDestinationAt(s, pos); ok {
-				out = append(out, m)
-				pos = m.fullEnd
-				continue
-			}
-		} else if s[pos] == '[' {
-			if m, ok := matchAngleDestinationAt(s, pos); ok {
-				out = append(out, m)
-				pos = m.fullEnd
-				continue
-			}
+	closes := newNextIndex(s, func(t string) int { return strings.IndexByte(t, ']') })
+	failedClose := -1
+	for pos := 0; pos < len(s); pos++ {
+		open := linkOpenerBracket(s, pos)
+		if open < 0 {
+			continue
 		}
-		pos++
+		closeBracket := closes.after(open + 1)
+		if closeBracket < 0 {
+			break
+		}
+		if closeBracket == failedClose {
+			continue
+		}
+		m, ok := matchAngleDestinationAt(s, pos, closeBracket)
+		if !ok {
+			failedClose = closeBracket
+			continue
+		}
+		out = append(out, m)
+		pos = m.fullEnd - 1
 	}
 	return out
 }
@@ -593,22 +624,17 @@ func unescapeMarkdownDestination(value string) string {
 	return b.String()
 }
 
-func matchMarkdownOpenerAt(s string, start int) (int, bool) {
-	pos := start
-	if pos < len(s) && s[pos] == '!' {
-		pos++
-	}
-	if pos >= len(s) || s[pos] != '[' {
+func newLabelStops(s string) *nextIndex {
+	return newNextIndex(s, func(t string) int { return strings.IndexAny(t, "]\n") })
+}
+
+func matchMarkdownOpenerAt(s string, start int, labelStops *nextIndex) (int, bool) {
+	open := linkOpenerBracket(s, start)
+	if open < 0 {
 		return 0, false
 	}
-	if pos > 0 && s[pos-1] == '\\' {
-		return 0, false
-	}
-	pos++
-	for pos < len(s) && s[pos] != ']' && s[pos] != '\n' {
-		pos++
-	}
-	if pos >= len(s) || s[pos] != ']' {
+	pos := labelStops.after(open + 1)
+	if pos < 0 || s[pos] != ']' {
 		return 0, false
 	}
 	pos++
@@ -636,6 +662,7 @@ func matchMarkdownTitle(s string, pos int) (int, bool) {
 
 func scanMarkdownDestinations(text, maskedText string) []Reference {
 	var refs []Reference
+	labelStops := newLabelStops(maskedText)
 	consumedUntil := 0
 	for i := 0; i < len(maskedText); i++ {
 		if i < consumedUntil {
@@ -644,7 +671,7 @@ func scanMarkdownDestinations(text, maskedText string) []Reference {
 		if maskedText[i] != '!' && maskedText[i] != '[' {
 			continue
 		}
-		start, ok := matchMarkdownOpenerAt(maskedText, i)
+		start, ok := matchMarkdownOpenerAt(maskedText, i, labelStops)
 		if !ok {
 			continue
 		}
@@ -1138,6 +1165,7 @@ func maskForRawHTML(text string) string {
 	}
 
 	s = string(buf)
+	labelStops := newLabelStops(s)
 	consumedUntil := 0
 	for i := 0; i < len(s); i++ {
 		if i < consumedUntil {
@@ -1146,7 +1174,7 @@ func maskForRawHTML(text string) string {
 		if s[i] != '!' && s[i] != '[' {
 			continue
 		}
-		start, ok := matchMarkdownOpenerAt(s, i)
+		start, ok := matchMarkdownOpenerAt(s, i, labelStops)
 		if !ok {
 			continue
 		}

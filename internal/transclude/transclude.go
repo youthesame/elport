@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -148,20 +149,27 @@ func splitPathParts(p string) []string {
 	return splitRawParts(filepath.Clean(p))
 }
 
+func splitSegments(p string) []string {
+	return strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' })
+}
+
 func resolveJoinedNonStrict(base, rel string) string {
-	var cur string
-	var rest string
 	if filepath.IsAbs(rel) {
 		vol := filepath.VolumeName(rel)
-		cur = vol + string(filepath.Separator)
-		rest = strings.TrimPrefix(rel, vol)
-	} else {
-		cur = ResolveNonStrict(base)
-		rest = rel
+		return resolveUnder(vol+string(filepath.Separator), strings.TrimPrefix(rel, vol))
 	}
-	segs := strings.FieldsFunc(rest, func(r rune) bool { return r == '/' || r == '\\' })
+	return resolveUnder(ResolveNonStrict(base), rel)
+}
+
+func resolveUnder(cur, rest string) string {
+	segs := splitSegments(rest)
+	if len(segs) > 0 && !slices.Contains(segs, "..") && !strings.ContainsRune(rest, '\\') {
+		if resolved, err := filepath.EvalSymlinks(filepath.Join(cur, rest)); err == nil {
+			return filepath.Clean(resolved)
+		}
+	}
 	for _, seg := range segs {
-		if seg == "" || seg == "." {
+		if seg == "." {
 			continue
 		}
 		if seg == ".." {
@@ -190,10 +198,25 @@ func ResolveNonStrict(p string) string {
 	return resolveJoinedNonStrict(cwd, p)
 }
 
-func hiddenAsWritten(docDir, raw string) bool {
+type docRoot struct {
+	dir      string
+	resolved string
+}
+
+func newDocRoot(docDir string) docRoot {
+	return docRoot{dir: docDir, resolved: ResolveNonStrict(docDir)}
+}
+
+func (d docRoot) join(rel string) string {
+	if filepath.IsAbs(rel) {
+		return resolveJoinedNonStrict("", rel)
+	}
+	return resolveUnder(d.resolved, rel)
+}
+
+func (d docRoot) hiddenAsWritten(raw string) bool {
 	if !filepath.IsAbs(raw) {
-		parts := strings.FieldsFunc(raw, func(r rune) bool { return r == '/' || r == '\\' })
-		return hasHiddenPart(parts)
+		return hasHiddenPart(splitSegments(raw))
 	}
 	rawParts := splitRawParts(raw)
 	below := func(base string) []string {
@@ -204,26 +227,28 @@ func hiddenAsWritten(docDir, raw string) bool {
 		}
 		return rawParts[shared:]
 	}
-	absDoc, err := filepath.Abs(docDir)
+	absDoc, err := filepath.Abs(d.dir)
 	if err != nil {
-		absDoc = docDir
+		absDoc = d.dir
 	}
-	resDoc := ResolveNonStrict(docDir)
-	return hasHiddenPart(below(absDoc)) && hasHiddenPart(below(resDoc))
+	return hasHiddenPart(below(absDoc)) && hasHiddenPart(below(d.resolved))
 }
 
-func ExposesHidden(docDir, raw, target string) bool {
-	if hiddenAsWritten(docDir, raw) {
+func (d docRoot) exposesHidden(raw, target string) bool {
+	if d.hiddenAsWritten(raw) {
 		return true
 	}
-	root := ResolveNonStrict(docDir)
-	rootParts := splitPathParts(root)
+	rootParts := splitPathParts(d.resolved)
 	targetParts := splitPathParts(target)
 	shared := 0
 	for shared < len(rootParts) && shared < len(targetParts) && rootParts[shared] == targetParts[shared] {
 		shared++
 	}
 	return hasHiddenPart(targetParts[shared:])
+}
+
+func ExposesHidden(docDir, raw, target string) bool {
+	return newDocRoot(docDir).exposesHidden(raw, target)
 }
 
 func isRegularFile(path string) bool {
@@ -291,7 +316,7 @@ func isRelativeTo(target, root string) (string, bool) {
 	return rel, true
 }
 
-func candidate(docDir, value string, ignore []IgnoreLayer, dirCache map[string][]string) (string, string, string) {
+func candidate(root docRoot, value string, ignore []IgnoreLayer, dirCache map[string][]string) (string, string, string) {
 	if value == "" || strings.HasPrefix(value, "#") || HasScheme(value) {
 		return "", "", ""
 	}
@@ -299,29 +324,25 @@ func candidate(docDir, value string, ignore []IgnoreLayer, dirCache map[string][
 		return "", "has a query string", ""
 	}
 	raw := value
-	joinPath := func(r string) string {
-		return resolveJoinedNonStrict(docDir, r)
-	}
-	p := joinPath(raw)
+	p := root.join(raw)
 	fragment := ""
 	if !isRegularFile(p) && strings.Contains(raw, "#") {
 		before, after, _ := strings.Cut(raw, "#")
 		raw = before
 		fragment = "#" + after
-		p = joinPath(raw)
+		p = root.join(raw)
 	}
 	if !isRegularFile(p) {
 		return "", "no such file", ""
 	}
-	if ExposesHidden(docDir, raw, p) {
+	if root.exposesHidden(raw, p) {
 		return "", "hidden path", ""
 	}
-	root := ResolveNonStrict(docDir)
-	rel, inside := isRelativeTo(p, root)
+	rel, inside := isRelativeTo(p, root.resolved)
 	if !inside {
 		return p, "", fragment
 	}
-	onDisk, ok := onDiskSpelling(root, rel, dirCache)
+	onDisk, ok := onDiskSpelling(root.resolved, rel, dirCache)
 	if !ok {
 		return "", "cannot be read", ""
 	}
@@ -329,16 +350,16 @@ func candidate(docDir, value string, ignore []IgnoreLayer, dirCache map[string][
 	if Ignored(relPosix, ignore) || Ignored(onDisk, ignore) {
 		return "", "", ""
 	}
-	return filepath.Join(root, filepath.FromSlash(onDisk)), "", fragment
+	return filepath.Join(root.resolved, filepath.FromSlash(onDisk)), "", fragment
 }
 
-func linkedDocument(docDir, value string) (string, string, bool, error) {
+func linkedDocument(root docRoot, value string) (string, string, bool, error) {
 	if value == "" || strings.HasPrefix(value, "#") || strings.Contains(value, "?") || HasScheme(value) {
 		return "", "", false, nil
 	}
 	raw, frag, hasFrag := strings.Cut(value, "#")
-	target := resolveJoinedNonStrict(docDir, raw)
-	if !isRegularFile(target) || ExposesHidden(docDir, raw, target) {
+	target := root.join(raw)
+	if !isRegularFile(target) || root.exposesHidden(raw, target) {
 		return "", "", false, nil
 	}
 	f, err := os.Open(target)
@@ -385,15 +406,16 @@ func filesEqual(a, b string) bool {
 
 func planWithMask(text, m, docDir string, ignore []IgnoreLayer, warn io.Writer) ([]Reference, error) {
 	dirCache := map[string][]string{}
+	root := newDocRoot(docDir)
 	for _, dest := range scanReferenceDefinitions(m) {
-		if cand, _, _ := candidate(docDir, dest, ignore, dirCache); cand != "" && warn != nil {
+		if cand, _, _ := candidate(root, dest, ignore, dirCache); cand != "" && warn != nil {
 			_, _ = fmt.Fprintf(warn, "warning: reference-style link not uploaded (elport rewrites inline links only): %s\n", dest)
 		}
 	}
 	refs := extractWithMask(text, m)
 	names := map[string]string{}
 	for i := range refs {
-		docPath, docFrag, isDoc, err := linkedDocument(docDir, refs[i].Path)
+		docPath, docFrag, isDoc, err := linkedDocument(root, refs[i].Path)
 		if err != nil {
 			return nil, err
 		}
@@ -402,7 +424,7 @@ func planWithMask(text, m, docDir string, ignore []IgnoreLayer, warn io.Writer) 
 			refs[i].Fragment = docFrag
 			continue
 		}
-		p, why, frag := candidate(docDir, refs[i].Path, ignore, dirCache)
+		p, why, frag := candidate(root, refs[i].Path, ignore, dirCache)
 		if why != "" && warn != nil {
 			_, _ = fmt.Fprintf(warn, "warning: local reference not uploaded (%s): %s\n", why, refs[i].Path)
 		}
@@ -438,8 +460,9 @@ func ListedFiles(entries []string, docDir string, ignore []IgnoreLayer, referenc
 	}
 	seen := map[string]bool{}
 	var out []string
+	root := newDocRoot(docDir)
 	for _, entry := range entries {
-		p, _, frag := candidate(docDir, entry, ignore, dirCache)
+		p, _, frag := candidate(root, entry, ignore, dirCache)
 		if p == "" || frag != "" {
 			return nil, fmt.Errorf("attachments: cannot upload %s (must be a file, not hidden or ignored)", entry)
 		}
@@ -463,8 +486,9 @@ func ListedFiles(entries []string, docDir string, ignore []IgnoreLayer, referenc
 func ResolveLocalPaths(paths []string, docDir string, ignore []IgnoreLayer) map[string]bool {
 	dirCache := map[string][]string{}
 	out := map[string]bool{}
+	root := newDocRoot(docDir)
 	for _, val := range paths {
-		if p, _, _ := candidate(docDir, val, ignore, dirCache); p != "" {
+		if p, _, _ := candidate(root, val, ignore, dirCache); p != "" {
 			out[p] = true
 		}
 	}
@@ -472,9 +496,18 @@ func ResolveLocalPaths(paths []string, docDir string, ignore []IgnoreLayer) map[
 }
 
 func ReplaceSpans(text string, refs []Reference, urls map[string]string) string {
+	resolved := map[string]string{}
+	resolve := func(p string) string {
+		r, ok := resolved[p]
+		if !ok {
+			r = ResolveNonStrict(p)
+			resolved[p] = r
+		}
+		return r
+	}
 	normalized := make(map[string]string, len(urls))
 	for k, v := range urls {
-		normalized[ResolveNonStrict(k)] = v
+		normalized[resolve(k)] = v
 	}
 	var b strings.Builder
 	pos := 0
@@ -489,7 +522,7 @@ func ReplaceSpans(text string, refs []Reference, urls map[string]string) string 
 		if target == "" {
 			continue
 		}
-		replacement, ok := normalized[ResolveNonStrict(target)]
+		replacement, ok := normalized[resolve(target)]
 		if !ok {
 			continue
 		}
