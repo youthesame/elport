@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,9 +27,17 @@ const viewDescription = "Read one Entity in a single call: metadata, Entity URL,
 	"and Attachment manifest (with upload_id). Supported body-referenced images are inlined automatically (up to 6, 700 KiB total); " +
 	"do not call get_attachment for images already marked inlined."
 
-const attachmentDescription = "Fetch one Attachment by upload_id (preferred) or name, such as CSV/TSV/JSON/text data or an image not already inlined by view_entity. " +
-	"Returns PNG/JPEG/GIF/WebP up to 700 KiB, or UTF-8 text up to 2 MiB (truncated at 128 KiB); " +
-	"binary or larger Attachments return direct local fetch instructions and the Entity URL."
+func attachmentDescription(executable string) string {
+	var argv bytes.Buffer
+	enc := json.NewEncoder(&argv)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode([]string{executable, "view", "--profile", "<Profile>", "--attachment-id", "<upload_id>", "<Entity URL>"})
+	return "Fetch one Attachment by upload_id (preferred) or name, such as CSV/TSV/JSON/text data or an image not already inlined by view_entity. " +
+		"Returns PNG/JPEG/GIF/WebP up to 700 KiB, or UTF-8 text up to 2 MiB (truncated at 128 KiB); " +
+		"an Attachment not returned in full (binary, larger, or truncated to a preview) starts with its upload_id, Entity URL, and Profile. " +
+		"To read the complete Attachment, fill those three values into this argv and run it as an argument array (not a shell string) " +
+		"with stdout redirected to a temporary file: " + strings.TrimSpace(argv.String()) + ". If you cannot run commands, give the user the Entity URL."
+}
 
 const revisionsDescription = "List saved body revisions of an Entity, or pass revision_id to read one stored historical body verbatim. eLabFTW does not create a revision on every save."
 

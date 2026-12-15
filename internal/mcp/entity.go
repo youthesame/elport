@@ -3,7 +3,6 @@ package mcp
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -315,10 +314,12 @@ func (s *server) getAttachment(ctx context.Context, sess *session, in attachment
 		return nil, fmt.Errorf("no matching Attachment on %s/%d; available: %s", entity, eid, strings.Join(avail, ", "))
 	}
 	u := *match
-	label := fmt.Sprintf("Attachment upload_id %d: %s", u.ID, transclude.UploadName(u))
+	name := oneLine(transclude.UploadName(u))
+	label := fmt.Sprintf("Attachment upload_id %d: %s", u.ID, name)
+	facts := fmt.Sprintf("Attachment upload_id %d\nEntity URL: %s\nProfile: %s\nName: %s\n", u.ID, elsync.EntityURL(sess.client.Root(), entity, eid), sess.profile, name)
 	size := uploadSize(u)
 	fallback := func(reason string) *sdk.CallToolResult {
-		return text(label + "\n\n" + reason + "\n\n" + s.saveInstructions(sess, entity, eid, u.ID))
+		return text(facts + reason)
 	}
 
 	if imageExts[ext(u)] && size <= imageBudget {
@@ -364,18 +365,5 @@ func (s *server) getAttachment(ctx context.Context, sess *session, in attachment
 	for cut > 0 && !utf8.RuneStart(data[cut]) {
 		cut--
 	}
-	note := fmt.Sprintf("\n\n[truncated: showing %d of %d bytes]\n\nTo read all of it:\n%s", cut, len(data), s.saveInstructions(sess, entity, eid, u.ID))
-	return text(label + "\n\n" + string(data[:cut]) + note), nil
-}
-
-func (s *server) saveInstructions(sess *session, entity string, eid, uploadID int) string {
-	entityURL := elsync.EntityURL(sess.client.Root(), entity, eid)
-	argv := []string{s.opts.Executable, "view", "--profile", sess.profile, "--attachment-id", strconv.Itoa(uploadID), entityURL}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(argv)
-	return "If you can run commands, execute this argv directly (as an argument array, not through a shell string) with stdout redirected to a temporary file, then inspect that file in this turn:\n" +
-		strings.TrimSpace(buf.String()) +
-		"\nIf you cannot run commands, give the user this Entity URL so they can open the Attachment in eLabFTW: " + entityURL
+	return text(fmt.Sprintf("%s[truncated: showing %d of %d bytes]\n\n%s", facts, cut, len(data), data[:cut])), nil
 }

@@ -67,7 +67,7 @@ func NewServer(opts Options) *sdk.Server {
 	s := &server{opts: opts, transports: client.NewTransportCache()}
 	addTool(srv, s, "list_entities", "List eLabFTW Entities", listDescription, listSchema(), s.listEntities)
 	addTool(srv, s, "view_entity", "View an eLabFTW Entity", viewDescription, targetSchema(nil), s.viewEntity)
-	addTool(srv, s, "get_attachment", "Get one Attachment", attachmentDescription, targetSchema(map[string]any{
+	addTool(srv, s, "get_attachment", "Get one Attachment", attachmentDescription(opts.Executable), targetSchema(map[string]any{
 		"upload_id": map[string]any{"type": "integer", "minimum": 1, "description": "Attachment upload_id from the view_entity manifest (preferred)."},
 		"name":      map[string]any{"type": "string", "description": "Case-insensitive Attachment name when upload_id is unknown."},
 	}), s.getAttachment)

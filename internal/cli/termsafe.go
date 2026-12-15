@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"unicode/utf8"
@@ -36,17 +37,15 @@ func fileOf(w io.Writer) (*os.File, bool) {
 	return nil, false
 }
 
+var ownSGR = [][]byte{
+	[]byte("\x1b[0m"), []byte("\x1b[31m"), []byte("\x1b[32m"), []byte("\x1b[33m"), []byte("\x1b[35m"), []byte("\x1b[36m"),
+	[]byte("\x1b[38;5;240m"), []byte("\x1b[38;5;22m"), []byte("\x1b[38;5;28m"), []byte("\x1b[38;5;34m"), []byte("\x1b[38;5;40m"),
+}
+
 func sgrEnd(p []byte, i int) int {
-	if i+1 >= len(p) || p[i] != 0x1b || p[i+1] != '[' {
-		return 0
-	}
-	for j := i + 2; j < len(p); j++ {
-		c := p[j]
-		if c == 'm' {
-			return j + 1
-		}
-		if c != ';' && (c < '0' || c > '9') {
-			return 0
+	for _, seq := range ownSGR {
+		if bytes.HasPrefix(p[i:], seq) {
+			return i + len(seq)
 		}
 	}
 	return 0
@@ -69,7 +68,7 @@ func sanitizeTerminal(p []byte) []byte {
 			out = append(out, '^', c^0x40)
 		case c == 0x7f:
 			out = append(out, '^', '?')
-		case (r >= 0x80 && r <= 0x9f) || (r == utf8.RuneError && size == 1):
+		case (r >= 0x80 && r <= 0x9f) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) || (r == utf8.RuneError && size == 1):
 			out = utf8.AppendRune(out, utf8.RuneError)
 		default:
 			out = append(out, p[i:i+size]...)

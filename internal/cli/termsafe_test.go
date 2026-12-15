@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 )
 
@@ -16,6 +17,9 @@ func TestSanitizeTerminal(t *testing.T) {
 		{"lone CR is shown", "real\rfake", "real^Mfake"},
 		{"trailing CR is shown", "a\r", "a^M"},
 		{"own SGR colors pass", "\x1b[32m✓\x1b[0m \x1b[38;5;240m·\x1b[0m", "\x1b[32m✓\x1b[0m \x1b[38;5;240m·\x1b[0m"},
+		{"conceal and black SGR are shown", "a\x1b[8mhidden\x1b[30mb", "a^[[8mhidden^[[30mb"},
+		{"combined and foreign 256-color SGR are shown", "\x1b[32;8mx\x1b[38;5;0my", "^[[32;8mx^[[38;5;0my"},
+		{"bidi overrides and isolates are replaced", "a\u202egnp.exe\u2066b\u2069", "a�gnp.exe�b�"},
 		{"erase display is shown", "hi\x1b[2J\x1b[1;1Hfake", "hi^[[2J^[[1;1Hfake"},
 		{"OSC title is shown", "Mallory\x1b]0;pwned\x07", "Mallory^[]0;pwned^G"},
 		{"unterminated CSI is shown", "x\x1b[31", "x^[[31"},
@@ -31,6 +35,19 @@ func TestSanitizeTerminal(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSanitizeTerminalPassesEveryOwnColor(t *testing.T) {
+	own := colorize("x", 0, true)
+	for _, code := range []int{31, 32, 33, 35, 36} {
+		own += colorize("x", code, true)
+	}
+	for _, c := range []int{240, 22, 28, 34, 40} {
+		own += fmt.Sprintf("\033[38;5;%dmx\033[0m", c)
+	}
+	if got := string(sanitizeTerminal([]byte(own))); got != own {
+		t.Fatalf("own colors must pass unchanged:\ngot  %q\nwant %q", got, own)
 	}
 }
 

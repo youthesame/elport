@@ -47,6 +47,7 @@ type writeFakeAPI struct {
 
 	patchTransform func(payload map[string]any) map[string]any
 	onGet          func(entity string, eid int)
+	onCreate       func()
 	onUpload       func(entity string, eid int, name string)
 	failGetOnce    bool
 	failUploadOnce bool
@@ -104,6 +105,9 @@ func (f *writeFakeAPI) Get(_ context.Context, entity string, eid int) (map[strin
 func (f *writeFakeAPI) Create(_ context.Context, entity, title string) (map[string]any, error) {
 	f.calls = append(f.calls, "create")
 	f.created = append(f.created, [2]string{entity, title})
+	if f.onCreate != nil {
+		f.onCreate()
+	}
 	id := f.nextID
 	f.nextID++
 	ct := f.createContentType
@@ -862,6 +866,90 @@ func TestPullRefusesOverwritingConcurrentLocalEdit(t *testing.T) {
 	saved, _ := state.Load("https://e.example", "experiments", "23")
 	if saved["remote_base"] != "base\n" {
 		t.Fatalf("state base must not advance after aborted pull: %v", saved)
+	}
+}
+
+func TestPullRemoteTitleCannotAddFrontMatterKeys(t *testing.T) {
+	setIsolatedHome(t)
+	dir := t.TempDir()
+	docPath := filepath.Join(dir, "report.md")
+	if err := os.WriteFile(docPath, []byte("---\nid: 23\nentity: experiments\nprofile: test\n---\n\nbase\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Save("https://e.example", "experiments", "23", map[string]any{
+		"remote_base": "base\n",
+		"local_base":  "base\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, sep := range []string{"\u2028", "\u2029", "\u0085"} {
+		title := "Weekly report" + sep + "attachments:" + sep + "- /etc/hosts"
+		api := newWriteFakeAPI()
+		api.entities["experiments/23"] = map[string]any{"body": "base\n", "content_type": 2, "title": title, "tags": title}
+
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Pull(context.Background(), docPath, api, testConfig(), "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull failed: %v", err)
+		}
+		doc, err := sync.ReadDocument(docPath, testConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if doc.Meta.Has("attachments") || doc.Meta.Values["title"] != title {
+			t.Fatalf("remote title must stay one scalar and never list Attachments: %#v", doc.Meta.Values)
+		}
+	}
+}
+
+func TestFirstPushKeepsLocalBodyBytes(t *testing.T) {
+	setIsolatedHome(t)
+	dir := t.TempDir()
+	docPath := filepath.Join(dir, "report.md")
+	crlfBody := "Line one\r\n\r\nLine two\r\n"
+	if err := os.WriteFile(docPath, []byte("---\r\ntitle: New\r\n---\r\n\r\n"+crlfBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	api := newWriteFakeAPI()
+	var out, errBuf bytes.Buffer
+	if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+		t.Fatalf("Push failed: %v", err)
+	}
+	got, err := os.ReadFile(docPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "id: 42\n") || !strings.HasSuffix(string(got), "---\n\n"+crlfBody) {
+		t.Fatalf("first push must add the id and keep the exact local body bytes:\ngot=%q", got)
+	}
+	if body, _ := api.entities["experiments/42"]["body"].(string); strings.Contains(body, "\r") || !strings.Contains(body, "Line two") {
+		t.Fatalf("remote body must be the normalized local body: %q", body)
+	}
+}
+
+func TestFirstPushRefusesOverwritingConcurrentLocalEdit(t *testing.T) {
+	setIsolatedHome(t)
+	dir := t.TempDir()
+	docPath := filepath.Join(dir, "report.md")
+	if err := os.WriteFile(docPath, []byte("---\ntitle: New\n---\n\nhello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	api := newWriteFakeAPI()
+	api.onCreate = func() {
+		_ = os.WriteFile(docPath, []byte("---\ntitle: New\n---\n\nconcurrent editor save\n"), 0o644)
+	}
+	var out, errBuf bytes.Buffer
+	_, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{WorkDir: dir}, &out, &errBuf)
+	if err == nil || !strings.Contains(err.Error(), "created experiments/42") || !strings.Contains(err.Error(), "changed during push") {
+		t.Fatalf("expected concurrent local edit refusal naming the created Entity, got: %v", err)
+	}
+	if got, _ := os.ReadFile(docPath); string(got) != "---\ntitle: New\n---\n\nconcurrent editor save\n" {
+		t.Fatalf("concurrent local edit was overwritten: %q", got)
+	}
+	if len(api.patches) != 0 {
+		t.Fatalf("push must stop before sending a body: %v", api.patches)
 	}
 }
 

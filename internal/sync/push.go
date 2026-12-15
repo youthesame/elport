@@ -746,7 +746,10 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		meta.Set("id", eid)
 		meta.Set("entity", doc.Entity)
 		meta.Set("profile", resolvedProfile)
-		if err := AtomicWriteDoc(docPath, frontmatter.Render(meta, string(doc.Body))); err != nil {
+		if verifyDocUnchanged(docPath, doc.raw) != nil {
+			return "", fmt.Errorf("created %s/%d, but %s changed during push, so the id was not written to it", doc.Entity, eid, filepath.Base(docPath))
+		}
+		if err := AtomicWriteDoc(docPath, frontmatter.Render(meta, doc.rawBody)); err != nil {
 			return "", fmt.Errorf("created %s/%d, but failed to write %s: %w", doc.Entity, eid, filepath.Base(docPath), err)
 		}
 		doc.ID = eid
