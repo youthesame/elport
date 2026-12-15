@@ -83,8 +83,7 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 			if err := verifyDocUnchanged(docPath, initialRaw); err != nil {
 				return "", err
 			}
-			rawBody := frontmatter.RawBody(string(initialRaw))
-			if err := AtomicWriteDoc(docPath, frontmatter.Render(merged, rawBody)); err != nil {
+			if err := AtomicWriteDoc(docPath, frontmatter.Render(merged, doc.rawBody)); err != nil {
 				return "", err
 			}
 		}

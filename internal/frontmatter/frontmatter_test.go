@@ -174,9 +174,13 @@ func TestFrontmatterGoldenParseServerID(t *testing.T) {
 
 func TestFrontmatterRenderParseRoundTripRapid(t *testing.T) {
 
+	hostile := []rune{'\n', '\t', '\r', 0, 0x7f, 0x85, 0x9f, 0xa0, 0x2028, 0x2029, 0xfeff, 0xfffe, 0xffff, ':', '-', '#', ' ', '\'', '"', '\\', '日'}
+	remoteText := rapid.StringOf(rapid.OneOf(rapid.SampledFrom(hostile), rapid.Rune()))
 	rapid.Check(t, func(t *rapid.T) {
 		id := rapid.IntRange(1, 100000).Draw(t, "id")
-		title := rapid.StringMatching(`[A-Za-z0-9 _:#'"\n\t\x00日本語]{1,30}`).Draw(t, "title")
+		title := rapid.OneOf(rapid.StringMatching(`[A-Za-z0-9 _:#'"\n\t\x00日本語]{1,30}`), remoteText).Draw(t, "title")
+		category := remoteText.Draw(t, "category")
+		tags := rapid.SliceOfN(remoteText, 1, 4).Draw(t, "tags")
 		profile := rapid.StringMatching(`[A-Za-z0-9_-]{1,12}`).Draw(t, "profile")
 		body := rapid.StringMatching(`[\nA-Za-z0-9 日本語._-]{0,40}`).Draw(t, "body")
 
@@ -184,6 +188,8 @@ func TestFrontmatterRenderParseRoundTripRapid(t *testing.T) {
 		meta.Set("id", id)
 		meta.Set("profile", profile)
 		meta.Set("title", title)
+		meta.Set("category", category)
+		meta.Set("tags", tags)
 
 		rendered := frontmatter.Render(meta, body)
 		parsed, parsedBody, err := frontmatter.Parse(rendered)
@@ -193,8 +199,16 @@ func TestFrontmatterRenderParseRoundTripRapid(t *testing.T) {
 		if parsedBody != body {
 			t.Fatalf("body mismatch: got %q, want %q", parsedBody, body)
 		}
-		if parsed.Values["id"] != id || parsed.Values["profile"] != profile || parsed.Values["title"] != title {
-			t.Fatalf("meta mismatch: got %#v, want id=%d profile=%q title=%q", parsed.Values, id, profile, title)
+		if !reflect.DeepEqual(parsed.Order, meta.Order) {
+			t.Fatalf("remote text changed the key set: got %q, want %q\nrendered=%q", parsed.Order, meta.Order, rendered)
+		}
+		wantTags := make([]any, len(tags))
+		for i, tag := range tags {
+			wantTags[i] = tag
+		}
+		if parsed.Values["id"] != id || parsed.Values["profile"] != profile || parsed.Values["title"] != title ||
+			parsed.Values["category"] != category || !reflect.DeepEqual(parsed.Values["tags"], wantTags) {
+			t.Fatalf("meta mismatch: got %#v, want id=%d profile=%q title=%q category=%q tags=%q", parsed.Values, id, profile, title, category, tags)
 		}
 	})
 }

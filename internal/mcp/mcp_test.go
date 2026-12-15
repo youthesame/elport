@@ -237,6 +237,9 @@ func TestToolsListWithoutLoginAndLazyAuth(t *testing.T) {
 	names := map[string]bool{}
 	for _, tool := range list.Tools {
 		names[tool.Name] = true
+		if tool.Name == "get_attachment" && !strings.Contains(tool.Description, `["/opt/elport/bin/elport","view","--profile","<Profile>","--attachment-id","<upload_id>","<Entity URL>"]`) {
+			t.Errorf("get_attachment description must carry the static save argv: %q", tool.Description)
+		}
 		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint {
 			t.Errorf("%s must be annotated read-only and non-destructive", tool.Name)
 		}
@@ -470,9 +473,12 @@ func TestGetAttachment(t *testing.T) {
 	if res.IsError || !utf8.ValidString(out) || !strings.Contains(out, fmt.Sprintf("[truncated: showing %d of %d bytes]", 128<<10, len(long))) {
 		t.Fatalf("truncated text attachment: %v %q", res.IsError, out[len(out)-400:])
 	}
-	argv := fmt.Sprintf(`["/opt/elport/bin/elport","view","--profile","lab","--attachment-id","3","%s"]`, entityURL)
-	if !strings.Contains(out, argv) {
-		t.Fatalf("missing argv %s in truncated output", argv)
+	header := "Attachment upload_id 3\nEntity URL: " + entityURL + "\nProfile: lab\nName: long.txt\n"
+	if !strings.HasPrefix(out, header) || strings.Index(out, "[truncated:") > strings.Index(out, "é") {
+		t.Fatalf("truncated output must state its facts before the untrusted content: %q", out[:400])
+	}
+	if strings.Contains(out, "/opt/elport/bin/elport") || strings.Contains(out, "execute") {
+		t.Fatalf("tool results must not carry run instructions: %q", out[:400])
 	}
 
 	for _, tc := range []struct {
@@ -481,12 +487,12 @@ func TestGetAttachment(t *testing.T) {
 	}{{4, false}, {5, false}, {6, true}, {7, true}} {
 		res = call(t, cs, "get_attachment", map[string]any{"id": "9", "entity": "items", "upload_id": tc.id})
 		out = texts(res)
-		want := fmt.Sprintf(`["/opt/elport/bin/elport","view","--profile","lab","--attachment-id","%d","%s"]`, tc.id, entityURL)
-		if res.IsError || !strings.Contains(out, want) || !strings.Contains(out, "give the user this Entity URL") || len(images(res)) != 0 {
+		want := fmt.Sprintf("Attachment upload_id %d\nEntity URL: %s\nProfile: lab\nName: ", tc.id, entityURL)
+		if res.IsError || !strings.HasPrefix(out, want) || !strings.Contains(out, "\nNot returned inline: ") || len(images(res)) != 0 {
 			t.Errorf("upload %d fallback: %q", tc.id, out)
 		}
-		if strings.Contains(strings.SplitN(out, "argv directly", 2)[1], "archive.zip") {
-			t.Errorf("fallback command must not carry the Attachment name")
+		if strings.Contains(out, "/opt/elport/bin/elport") || strings.Contains(out, "execute") {
+			t.Errorf("tool results must not carry run instructions: %q", out)
 		}
 		if got := f.downloadCount(tc.id) > 0; got != tc.download {
 			t.Errorf("upload %d downloaded=%v, want %v", tc.id, got, tc.download)

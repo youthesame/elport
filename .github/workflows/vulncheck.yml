@@ -17,8 +17,14 @@ permissions:
 
 jobs:
   govulncheck:
-    # Scans the Linux build graph (GOOS=linux).
+    # One scan per release build graph; the action installs govulncheck for the runner and scans with this GOOS.
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goos: [linux, darwin, windows]
+    env:
+      GOOS: ${{ matrix.goos }}
     steps:
       - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
         with:

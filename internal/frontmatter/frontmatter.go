@@ -671,21 +671,19 @@ func needsDoubleQuote(s string) bool {
 		strings.Contains(s, " \n") || strings.Contains(s, "\t\n") {
 		return true
 	}
-	for i := range len(s) {
-		ch := s[i]
-		if (ch < 0x20 && ch != '\n') || ch == 0x7f {
-			return true
-		}
-	}
-	return false
+	return strings.ContainsFunc(s, yamlUnprintable)
+}
+
+func yamlUnprintable(r rune) bool {
+	return (r < 0x20 && r != '\n') || (r >= 0x7f && r <= 0x9f) ||
+		r == 0x2028 || r == 0x2029 || r == 0xfeff || r == 0xfffe || r == 0xffff
 }
 
 func emitDoubleQuoted(s string) string {
 	var b strings.Builder
 	b.WriteByte('"')
-	for i := range len(s) {
-		ch := s[i]
-		switch ch {
+	for _, r := range s {
+		switch r {
 		case '\\':
 			b.WriteString(`\\`)
 		case '"':
@@ -699,10 +697,13 @@ func emitDoubleQuoted(s string) string {
 		case 0:
 			b.WriteString(`\0`)
 		default:
-			if ch < 0x20 || ch == 0x7f {
-				fmt.Fprintf(&b, `\x%02x`, ch)
-			} else {
-				b.WriteByte(ch)
+			switch {
+			case !yamlUnprintable(r):
+				b.WriteRune(r)
+			case r < 0x100:
+				fmt.Fprintf(&b, `\x%02x`, r)
+			default:
+				fmt.Fprintf(&b, `\u%04x`, r)
 			}
 		}
 	}

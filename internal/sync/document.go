@@ -47,13 +47,14 @@ func (e HtmlEntityError) Error() string {
 }
 
 type Document struct {
-	Path   string
-	Meta   frontmatter.Meta
-	Body   LocalBody
-	Entity string
-	ID     int
-	HasID  bool
-	raw    []byte
+	Path    string
+	Meta    frontmatter.Meta
+	Body    LocalBody
+	Entity  string
+	ID      int
+	HasID   bool
+	raw     []byte
+	rawBody string
 }
 
 type Remote struct {
@@ -245,12 +246,17 @@ func parseDocumentBytes(path string, raw []byte, cfg *config.Data) (*Document, e
 	if e, ok := meta.Values["entity"].(string); ok && e != "" {
 		entity = e
 	}
+	rawBody := string(raw)
+	if body != normalized {
+		rawBody = frontmatter.RawBody(rawBody)
+	}
 	doc := &Document{
-		Path:   path,
-		Meta:   meta,
-		Body:   LocalBody(body),
-		Entity: entity,
-		raw:    raw,
+		Path:    path,
+		Meta:    meta,
+		Body:    LocalBody(body),
+		Entity:  entity,
+		raw:     raw,
+		rawBody: rawBody,
 	}
 	if rawID, exists := meta.Values["id"]; exists {
 		id, err := frontmatter.ValidateID(rawID)
