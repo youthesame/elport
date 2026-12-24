@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/youthesame/elport/internal/render"
 	"github.com/youthesame/elport/internal/transclude"
 )
 
@@ -59,7 +60,11 @@ func Inspect(ctx context.Context, remote *Remote, remoteDoc map[string]any) (*Re
 	body := strField(remoteDoc, "body")
 	isHTML := IsHTML(remoteDoc)
 	if isHTML {
-		body = transclude.ReadableHTML(body)
+		if md, merr := render.HTMLToMarkdown(body, remote.BaseURL); merr == nil {
+			body = md
+		} else {
+			body = transclude.ReadableHTML(body)
+		}
 	}
 	body = transclude.AbsoluteLinks(body, remote.BaseURL)
 	attachments := ReversibleUploads(uploads)

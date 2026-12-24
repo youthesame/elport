@@ -23,7 +23,7 @@ const (
 
 const listDescription = "Search or browse one Entity type. Returns one summary line per Entity with its Entity URL."
 
-const viewDescription = "Read one Entity in a single call: metadata, Entity URL, body (Markdown or cleaned HTML), steps, related Entities, comments, " +
+const viewDescription = "Read one Entity in a single call: metadata, Entity URL, body (Markdown; HTML entities converted to Markdown), steps, related Entities, comments, " +
 	"and Attachment manifest (with upload_id). Supported body-referenced images are inlined automatically (up to 6, 700 KiB total); " +
 	"do not call get_attachment for images already marked inlined."
 

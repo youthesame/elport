@@ -36,6 +36,7 @@ type writeFakeAPI struct {
 
 	calls             []string
 	created           [][2]string
+	createdCTs        []int
 	patches           []map[string]any
 	uploaded          []string
 	attempted         []string
@@ -102,9 +103,10 @@ func (f *writeFakeAPI) Get(_ context.Context, entity string, eid int) (map[strin
 	return map[string]any{"body": "", "content_type": 2, "userid": json.Number("1"), "team": json.Number("7")}, nil
 }
 
-func (f *writeFakeAPI) Create(_ context.Context, entity, title string) (map[string]any, error) {
+func (f *writeFakeAPI) Create(_ context.Context, entity, title string, contentType int) (map[string]any, error) {
 	f.calls = append(f.calls, "create")
 	f.created = append(f.created, [2]string{entity, title})
+	f.createdCTs = append(f.createdCTs, contentType)
 	if f.onCreate != nil {
 		f.onCreate()
 	}
@@ -112,7 +114,10 @@ func (f *writeFakeAPI) Create(_ context.Context, entity, title string) (map[stri
 	f.nextID++
 	ct := f.createContentType
 	if ct == 0 {
-		ct = 2
+		ct = contentType
+	}
+	if ct == 0 {
+		ct = 1
 	}
 	f.entities[fmt.Sprintf("%s/%d", entity, id)] = map[string]any{
 		"id":           json.Number(fmt.Sprintf("%d", id)),
@@ -304,7 +309,7 @@ func TestPushCreateUploadReuseAndSameFormBase(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "fig.png"), []byte("png-bytes"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(docPath, []byte("---\ntitle: Demo\ntags:\n- alpha\n---\n\nSee ![fig](fig.png)\n"), 0o644); err != nil {
+	if err := os.WriteFile(docPath, []byte("---\ntitle: Demo\nformat: markdown\ntags:\n- alpha\n---\n\nSee ![fig](fig.png)\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -431,8 +436,9 @@ func TestPushRefusesLockEvenWithForceAndRefusesHTML(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := state.Save("https://e.example", "experiments", "1", map[string]any{
-		"remote_base": "old",
-		"local_base":  "old",
+		"remote_base":  "old",
+		"local_base":   "old",
+		"content_type": 2,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -445,8 +451,8 @@ func TestPushRefusesLockEvenWithForceAndRefusesHTML(t *testing.T) {
 	}
 
 	api.entities["experiments/1"] = map[string]any{"body": "<p>rich text</p>", "content_type": 1}
-	if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{Force: true, WorkDir: dir}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "HTML entity") {
-		t.Fatalf("expected HTML refusal, got: %v", err)
+	if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{Force: true, WorkDir: dir}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "mode mismatch") {
+		t.Fatalf("expected mode mismatch refusal, got: %v", err)
 	}
 }
 

@@ -60,7 +60,6 @@ type Command struct {
 	DryRun        bool
 	Force         bool
 	Yes           bool
-	ConfirmRemote string
 	Format        string
 	Base          bool
 	Resolved      bool
@@ -276,8 +275,7 @@ func Parse(args []string, stdout io.Writer) (*Command, int, error) {
 		addTargetFlags(fs, cmd)
 		fs.BoolVarP(&cmd.DryRun, "dry-run", "n", false, "show what would change without uploading")
 		fs.BoolVarP(&cmd.Force, "force", "f", false, "overwrite even if the remote has diverged")
-		fs.BoolVarP(&cmd.Yes, "yes", "y", false, "skip confirmations (access widening, large uploads)")
-		fs.StringVar(&cmd.ConfirmRemote, "confirm-remote", "", "confirm overwriting a reviewed remote HTML body by SHA-256 prefix (12+ hex chars)")
+		fs.BoolVarP(&cmd.Yes, "yes", "y", false, "skip confirmations (access widening, large uploads, format switches)")
 	case "pull", "fetch", "status":
 		addTargetFlags(fs, cmd)
 	case "comments", "comment":
@@ -290,7 +288,7 @@ func Parse(args []string, stdout io.Writer) (*Command, int, error) {
 		fs.BoolVar(&cmd.Resolved, "resolved", false, "mark a hand-merged conflict as resolved")
 	case "new":
 		addChoiceFlag(fs, &cmd.Entity, "entity", "experiments", "entity type to create (default: experiments)", entities)
-		addChoiceFlag(fs, &cmd.Format, "format", "", "publish format: markdown or html (default: markdown)", formats)
+		addChoiceFlag(fs, &cmd.Format, "format", "", "publish format: html or markdown (default: html)", formats)
 		fs.StringVar(&cmd.Profile, "profile", "", "config profile to use")
 		fs.StringVarP(&cmd.Output, "output", "o", "report.md", "local document to create (default: report.md)")
 	case "list":

@@ -73,7 +73,7 @@ func TestReadOnlyClientAllowsGetsAndRefusesWritesBeforeHTTP(t *testing.T) {
 		t.Fatalf("Approve: %v", err)
 	}
 	refused := map[string]func() error{
-		"Create":     func() error { _, err := c.Create(ctx, "experiments", "t"); return err },
+		"Create":     func() error { _, err := c.Create(ctx, "experiments", "t", 1); return err },
 		"Patch":      func() error { _, err := c.Patch(ctx, "experiments", 1, map[string]any{"body": "x"}); return err },
 		"Upload":     func() error { _, err := c.Upload(ctx, "experiments", 1, approved.Files[0]); return err },
 		"AddTag":     func() error { return c.AddTag(ctx, "experiments", 1, "x") },

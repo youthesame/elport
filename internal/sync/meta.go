@@ -9,7 +9,6 @@ import (
 
 	"github.com/youthesame/elport/internal/frontmatter"
 	"github.com/youthesame/elport/internal/plan"
-	"github.com/youthesame/elport/internal/transclude"
 )
 
 var permissionAudiences = map[string]string{
@@ -280,29 +279,27 @@ func mergeMeta(meta frontmatter.Meta, base map[string]any, remoteDoc map[string]
 	return merged, newBase
 }
 
-func rememberRemotePathsForSources(saved map[string]any, sources ...plan.RemoteSource) []string {
+func rememberRemotePathsForSources(saved map[string]any, baseURL string, extraPaths []string, sources ...plan.RemoteSource) []string {
 	seen := savedStringList(saved, "remote_paths")
 	inSeen := make(map[string]bool, len(seen))
 	for _, v := range seen {
 		inSeen[v] = true
 	}
+	add := func(value string) {
+		if value != "" && !inSeen[value] {
+			inSeen[value] = true
+			seen = append(seen, value)
+		}
+	}
+	for _, v := range extraPaths {
+		add(v)
+	}
 	for _, src := range sources {
-		for _, value := range transclude.BarePathsForMode(src.Body, src.ContentType) {
-			if !inSeen[value] {
-				inSeen[value] = true
-				seen = append(seen, value)
-			}
+		for _, value := range extractRemotePathsForBody(src.Body, src.ContentType, baseURL) {
+			add(value)
 		}
 	}
 	return seen
-}
-
-func rememberRemotePaths(saved map[string]any, bodies ...string) []string {
-	sources := make([]plan.RemoteSource, len(bodies))
-	for i, body := range bodies {
-		sources[i] = plan.RemoteSource{Body: body, ContentType: 2}
-	}
-	return rememberRemotePathsForSources(saved, sources...)
 }
 
 func carriedState(saved map[string]any) map[string]any {

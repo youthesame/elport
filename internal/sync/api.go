@@ -12,7 +12,7 @@ type API interface {
 	Me(ctx context.Context) (map[string]any, error)
 	Info(ctx context.Context) (map[string]any, error)
 	Get(ctx context.Context, entity string, eid int) (map[string]any, error)
-	Create(ctx context.Context, entity, title string) (map[string]any, error)
+	Create(ctx context.Context, entity, title string, contentType int) (map[string]any, error)
 	Patch(ctx context.Context, entity string, eid int, payload map[string]any) (map[string]any, error)
 	Uploads(ctx context.Context, entity string, eid int) ([]map[string]any, error)
 	Comments(ctx context.Context, entity string, eid int) ([]map[string]any, error)

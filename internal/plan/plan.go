@@ -80,20 +80,6 @@ func (l *LocalResult) LocalFiles() []string {
 	return out
 }
 
-func (l *LocalResult) DocRefs() []transclude.Reference {
-	if l == nil {
-		return nil
-	}
-	var out []transclude.Reference
-	for _, r := range l.refs {
-		if r.Doc != "" {
-			r.File = ""
-			out = append(out, r)
-		}
-	}
-	return out
-}
-
 type RemoteSource struct {
 	Body        string
 	ContentType int
@@ -195,7 +181,7 @@ func ApproveFromLocalSources(local *LocalResult, docDir string, ignore []transcl
 	for _, rs := range remoteSources {
 		allRemotePaths = append(allRemotePaths, transclude.BarePathsForMode(rs.Body, rs.ContentType)...)
 	}
-	linked := transclude.ResolveLocalPaths(allRemotePaths, docDir, ignore)
+	linked := transclude.ResolveLocalPaths(allRemotePaths, docDir, nil)
 	linkedStats := make([]os.FileInfo, 0, len(linked))
 	for lp := range linked {
 		if info, err := os.Stat(lp); err == nil {
@@ -213,6 +199,16 @@ func ApproveFromLocalSources(local *LocalResult, docDir string, ignore []transcl
 	}
 
 	for i := range refs {
+		if refs[i].Doc != "" {
+			isRemoteLinked := linked[refs[i].Doc] || sameDiskFile(refs[i].Doc, linkedStats)
+			if isRemoteLinked {
+				if warn != nil {
+					_, _ = fmt.Fprintf(warn, "warning: not linked, referenced from the remote body (a path written on the server side): %s\n", refs[i].Path)
+				}
+				refs[i].Doc = ""
+			}
+			continue
+		}
 		if refs[i].File == "" {
 			continue
 		}

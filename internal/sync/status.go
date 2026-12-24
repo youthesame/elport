@@ -15,7 +15,6 @@ import (
 	"github.com/youthesame/elport/internal/config"
 	"github.com/youthesame/elport/internal/frontmatter"
 	"github.com/youthesame/elport/internal/plan"
-	"github.com/youthesame/elport/internal/render"
 	"github.com/youthesame/elport/internal/state"
 	"github.com/youthesame/elport/internal/transclude"
 )
@@ -39,13 +38,21 @@ func Status(ctx context.Context, docPath string, api API, cfg *config.Data, prof
 	return StatusDocument(ctx, doc, api, cfg, profile, stdout, stderr)
 }
 
+func planLocalForCT(body, docDir string, ignore []transclude.IgnoreLayer, attachments []string, ct int, stderr io.Writer) (*plan.LocalResult, error) {
+	if ct == 1 {
+		return plan.LocalCandidatesHTML(body, docDir, ignore, attachments, stderr)
+	}
+	return plan.LocalCandidates(body, docDir, ignore, attachments, stderr)
+}
+
 func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Data, profile string, stdout, stderr io.Writer) (string, error) {
 	docPath := doc.Path
 	var err error
 	var saved map[string]any
 	var remote *Remote
+	var baseURL string
 	if doc.HasID {
-		_, baseURL, _, err := config.BaseTarget(cfg, profile, metaProfile(doc.Meta))
+		_, baseURL, _, err = config.BaseTarget(cfg, profile, metaProfile(doc.Meta))
 		if err != nil {
 			return "", err
 		}
@@ -61,17 +68,34 @@ func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Dat
 
 	ignore := ignoreLayers(cfg)
 	docFormat := DocFormat(doc.Meta)
-	var localPlan *plan.LocalResult
-	if docFormat == "html" {
-		localPlan, err = plan.LocalCandidatesHTML(string(doc.Body), filepath.Dir(docPath), ignore, metaAttachments(doc.Meta), stderr)
-	} else {
-		localPlan, err = plan.LocalCandidates(string(doc.Body), filepath.Dir(docPath), ignore, metaAttachments(doc.Meta), stderr)
+	hasBase := HasBase(saved)
+
+	var remoteDoc map[string]any
+	var uploads []transclude.Upload
+	var remoteErr error
+	if remote != nil {
+		remoteDoc, remoteErr = remote.Get(ctx)
+		if remoteErr == nil {
+			uploads, remoteErr = remote.Uploads(ctx, remoteDoc)
+		}
 	}
+
+	online := remote != nil && remoteErr == nil
+	curCT := 0
+	if online {
+		curCT = remoteContentType(remoteDoc)
+	}
+	targetCT, modeErr := ResolveEffectiveContentType(docFormat, doc.HasID, online, curCT, saved, doc.Entity, doc.ID)
+	modeMismatch := modeErr != nil
+	if modeMismatch {
+		targetCT = curCT
+	}
+
+	localPlan, err := planLocalForCT(string(doc.Body), filepath.Dir(docPath), ignore, metaAttachments(doc.Meta), targetCT, stderr)
 	if err != nil {
 		return "", err
 	}
 
-	hasBase := HasBase(saved)
 	var summary []string
 	if docFormat != "" {
 		_, _ = fmt.Fprintf(stdout, "format: %s\n", docFormat)
@@ -95,34 +119,31 @@ func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Dat
 		return "not pushed yet", nil
 	}
 
-	remoteDoc, err := remote.Get(ctx)
-	var uploads []transclude.Upload
-	if err == nil {
-		uploads, err = remote.Uploads(ctx, remoteDoc)
-	}
-	if err != nil {
+	if remoteErr != nil {
 		var notFound client.NotFoundError
-		if errors.As(err, &notFound) {
+		if errors.As(remoteErr, &notFound) {
 			_, _ = fmt.Fprintln(stdout, "remote: missing (deleted on the server?)")
 			return "remote missing", nil
 		}
 		var connErr client.ConnectionError
-		if errors.As(err, &connErr) {
+		if errors.As(remoteErr, &connErr) {
 			_, _ = fmt.Fprintln(stdout, "uploads reuse: unavailable (offline?)")
 			_, _ = fmt.Fprintln(stdout, "remote: unavailable (offline?)")
 			_, _ = fmt.Fprintln(stdout, "mode: unavailable (offline?)")
 			return "remote unavailable (offline?)", nil
 		}
-		return "", err
+		return "", remoteErr
 	}
 
 	WarnUnmatchedAttachments(string(doc.Body), uploads, remote.BaseURL, stderr)
-	if !IsHTML(remoteDoc) && docFormat != "html" {
+	if targetCT != 1 {
 		WarnRawHTMLOnV6(ctx, api, string(doc.Body), stderr)
 	}
 
 	remoteBody := RemoteBody(strField(remoteDoc, "body"))
-	approved, err := plan.ApproveFromLocalSources(localPlan, filepath.Dir(docPath), ignore, remoteSourcesForPlan(remoteDoc, saved, remoteBody), savedStringList(saved, "remote_paths"), stderr)
+	extraPaths := extractRemotePathsForBody(string(remoteBody), curCT, baseURL)
+	allRemotePaths := mergeUniqueStrings(savedStringList(saved, "remote_paths"), extraPaths)
+	approved, err := plan.ApproveFromLocalSources(localPlan, filepath.Dir(docPath), ignore, remoteSourcesForPlan(remoteDoc, saved, remoteBody), allRemotePaths, stderr)
 	if err != nil {
 		return "", err
 	}
@@ -151,18 +172,13 @@ func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Dat
 		_, _ = fmt.Fprintf(stdout, "uploads reuse: %s\n", strings.Join(reusedNames, ", "))
 	}
 
-	isRegHTML := IsRegisteredHTML(saved)
 	mode := "unknown"
 	if ct, ok := intField(remoteDoc, "content_type"); ok {
 		switch ct {
+		case 1:
+			mode = "html"
 		case 2:
 			mode = "markdown"
-		case 1:
-			if isRegHTML {
-				mode = "html (published by elport)"
-			} else {
-				mode = "html (elport only reads it)"
-			}
 		default:
 			mode = strconv.Itoa(ct)
 		}
@@ -200,34 +216,17 @@ func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Dat
 		}
 	}
 
-	_, hasPP := PendingPublish(saved)
 	if !hasBase {
 		_, _ = fmt.Fprintln(stdout, "remote: base unavailable (comparison unavailable)")
-	} else if remoteBody == RemoteBody(strField(saved, "remote_base")) {
+	} else if remoteMatchesBase(remoteBody, RemoteBody(strField(saved, "remote_base")), curCT, savedBaseContentType(saved), baseURL) {
 		_, _ = fmt.Fprintln(stdout, "remote: unchanged")
-	} else if isRegHTML || IsHTML(remoteDoc) || hasPP {
-		_, _ = fmt.Fprintln(stdout, `remote: changed (use "elport diff")`)
-		summary = append(summary, "remote changed")
 	} else {
 		_, _ = fmt.Fprintln(stdout, `remote: changed (use "elport pull")`)
 		summary = append(summary, "remote changed")
 	}
-	if hasPP {
-		_, _ = fmt.Fprintln(stdout, `publish: interrupted (inspect with "elport diff" and re-run "elport push")`)
-		summary = append(summary, "interrupted publish")
-	}
-	if isRegHTML && !IsHTML(remoteDoc) {
+	if modeMismatch {
+		_, _ = fmt.Fprintf(stdout, "mode mismatch: local base is %s, remote is %s\n", contentTypeName(SavedContentType(saved)), contentTypeName(curCT))
 		summary = append(summary, "mode mismatch")
-	}
-	if isRegHTML {
-		savedHash := ShortHash(BodySHA256(strField(saved, "remote_base")))
-		if remoteBody == RemoteBody(strField(saved, "remote_base")) {
-			_, _ = fmt.Fprintf(stdout, "remote sha256: %s (matches remote)\n", savedHash)
-		} else {
-			_, _ = fmt.Fprintf(stdout, "remote sha256: %s (remote is %s)\n", savedHash, ShortHash(BodySHA256(string(remoteBody))))
-		}
-	} else if IsHTML(remoteDoc) {
-		_, _ = fmt.Fprintf(stdout, "remote sha256: %s\n", ShortHash(BodySHA256(string(remoteBody))))
 	}
 	if locked {
 		summary = append(summary, "locked")
@@ -305,97 +304,13 @@ func DiffDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		if err != nil {
 			return err
 		}
-		docFormat := DocFormat(doc.Meta)
-		if IsHTML(remoteDoc) || docFormat == "html" || IsRegisteredHTML(saved) {
-			rawRemote := strField(remoteDoc, "body")
-			ignore := ignoreLayers(cfg)
-			revertToMD := docFormat == "markdown"
-			var localPlan *plan.LocalResult
-			if revertToMD {
-				localPlan, err = plan.LocalCandidates(string(doc.Body), filepath.Dir(docPath), ignore, metaAttachments(doc.Meta), stderr)
-			} else {
-				localPlan, err = plan.LocalCandidatesHTML(string(doc.Body), filepath.Dir(docPath), ignore, metaAttachments(doc.Meta), stderr)
-			}
-			if err != nil {
-				return err
-			}
-			linkURLs, _, err := resolveDocumentLinks(localPlan.DocRefs(), "", stderr)
-			if err != nil {
-				return err
-			}
-			approved, err := plan.ApproveFromLocalSources(localPlan, filepath.Dir(docPath), ignore, remoteSourcesForPlan(remoteDoc, saved, RemoteBody(rawRemote)), savedStringList(saved, "remote_paths"), stderr)
-			if err != nil {
-				return err
-			}
-			urls := make(map[string]string, len(approved.Files)+len(linkURLs))
-			if len(approved.Files) > 0 {
-				index := IndexUploads(uploads)
-				for _, ap := range approved.Files {
-					if matched, ok := index.Match(ap.Path()); ok {
-						urls[ap.Path()] = transclude.DownloadURL(remote.BaseURL, matched)
-					} else {
-						urls[ap.Path()] = "UPLOAD_PENDING:" + filepath.Base(ap.Path())
-					}
-				}
-			}
-			for k, v := range linkURLs {
-				urls[k] = v
-			}
-			outgoing := transclude.ReplaceSpans(string(doc.Body), approved.Refs, urls)
-			var diffText string
-			if revertToMD {
-				fromText := normalizeRemoteDiff(rawRemote)
-				if IsHTML(remoteDoc) {
-					fromText = render.CanonHTML(rawRemote)
-				}
-				toText := normalizeRemoteDiff(outgoing)
-				ud := difflib.UnifiedDiff{
-					A:        splitLinesKeepEnds(fromText),
-					B:        splitLinesKeepEnds(toText),
-					FromFile: "remote",
-					ToFile:   "local",
-					Context:  3,
-				}
-				diffText, err = difflib.GetUnifiedDiffString(ud)
-				if err != nil {
-					return err
-				}
-			} else {
-				renderedLocal, err := render.MarkdownToHTML(outgoing)
-				if err != nil {
-					return err
-				}
-				if IsHTML(remoteDoc) {
-					diffText, err = CanonHTMLDiff("remote", rawRemote, "local", renderedLocal)
-					if err != nil {
-						return err
-					}
-					if diffText == "" && rawRemote != renderedLocal && stderr != nil {
-						_, _ = fmt.Fprintln(stderr, "note: raw HTML differs although canonical HTML is identical")
-					}
-				} else {
-					ud := difflib.UnifiedDiff{
-						A:        splitLinesKeepEnds(normalizeRemoteDiff(rawRemote)),
-						B:        splitLinesKeepEnds(render.CanonHTML(renderedLocal)),
-						FromFile: "remote",
-						ToFile:   "local",
-						Context:  3,
-					}
-					diffText, err = difflib.GetUnifiedDiffString(ud)
-					if err != nil {
-						return err
-					}
-				}
-			}
-			if stderr != nil {
-				_, _ = fmt.Fprintf(stderr, "remote sha256: %s\n", ShortHash(BodySHA256(rawRemote)))
-			}
-			_, err = io.WriteString(stdout, diffText)
+		curCT := remoteContentType(remoteDoc)
+		rawRemote := RemoteBody(strField(remoteDoc, "body"))
+		lifted, err := liftRemoteForSync(rawRemote, curCT, saved, uploads, filepath.Dir(docPath), remote.BaseURL, HasBase(saved) && savedBaseContentType(saved) == curCT, cfg, metaAttachments(doc.Meta))
+		if err != nil {
 			return err
 		}
-		relinked := transclude.Relink(strField(remoteDoc, "body"), savedDocLinks(saved))
-		rev, _ := transclude.Reverse(relinked, uploads, remote.BaseURL)
-		other = normalizeRemoteDiff(rev)
+		other = normalizeRemoteDiff(lifted.source)
 		local = normalizeRemoteDiff(string(doc.Body))
 		fromFile = "remote"
 	}

@@ -194,11 +194,11 @@ func TestClientEndpointsCachingErrorsAndJSONContentType(t *testing.T) {
 		t.Errorf("Info called server %d times, want 1", infoCalls)
 	}
 
-	created, err := c.Create(context.Background(), "experiments", "New Exp")
+	created, err := c.Create(context.Background(), "experiments", "New Exp", 1)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if created["id"] != "99" || createdPayload["content_type"] != float64(2) {
+	if created["id"] != "99" || createdPayload["content_type"] != float64(1) {
 		t.Fatalf("Create result=%#v payload=%#v", created, createdPayload)
 	}
 
@@ -235,7 +235,7 @@ func TestClientCreateJSONNullBodyWithLocationDoesNotPanic(t *testing.T) {
 	defer srv.Close()
 
 	c := tlsClientForServer(t, srv, "1-key")
-	got, err := c.Create(context.Background(), "experiments", "T")
+	got, err := c.Create(context.Background(), "experiments", "T", 1)
 	if err != nil {
 		t.Fatalf("Create with null body: %v", err)
 	}

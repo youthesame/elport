@@ -459,12 +459,12 @@ func (l *lazyAPI) Get(ctx context.Context, entity string, eid int) (map[string]a
 	return c.Get(ctx, entity, eid)
 }
 
-func (l *lazyAPI) Create(ctx context.Context, entity, title string) (map[string]any, error) {
+func (l *lazyAPI) Create(ctx context.Context, entity, title string, contentType int) (map[string]any, error) {
 	c, err := l.get()
 	if err != nil {
 		return nil, err
 	}
-	return c.Create(ctx, entity, title)
+	return c.Create(ctx, entity, title, contentType)
 }
 
 func (l *lazyAPI) Patch(ctx context.Context, entity string, eid int, payload map[string]any) (map[string]any, error) {
@@ -901,14 +901,13 @@ func runDocOne(ctx context.Context, cmd *Command, docPath string, stdin io.Reade
 		}
 		wd, _ := env.workDir()
 		s, err := sync.PushDocument(ctx, doc, c, data, sync.PushOptions{
-			Profile:       cmd.Profile,
-			DryRun:        cmd.DryRun,
-			Force:         cmd.Force,
-			AssumeYes:     cmd.Yes,
-			ConfirmRemote: cmd.ConfirmRemote,
-			Stdin:         stdin,
-			CanPrompt:     !batch && env.canPrompt(stdin, stdout),
-			WorkDir:       wd,
+			Profile:   cmd.Profile,
+			DryRun:    cmd.DryRun,
+			Force:     cmd.Force,
+			AssumeYes: cmd.Yes,
+			Stdin:     stdin,
+			CanPrompt: !batch && env.canPrompt(stdin, stdout),
+			WorkDir:   wd,
 		}, stdout, stderr)
 		return s, true, doc, err
 	case "pull":
@@ -975,10 +974,6 @@ func runDocCommand(ctx context.Context, cmd *Command, stdin io.Reader, stdout, s
 	}
 	if cmd.Force {
 		_, _ = fmt.Fprintln(stderr, "--force works on one document at a time")
-		return ExitError
-	}
-	if cmd.ConfirmRemote != "" {
-		_, _ = fmt.Fprintln(stderr, "--confirm-remote works on one document at a time")
 		return ExitError
 	}
 	docs, skipped := expandDocPaths(cmd.Docs)

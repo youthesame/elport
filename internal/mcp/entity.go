@@ -208,7 +208,7 @@ func renderEntity(r *elsync.ReadableEntity, notes map[int]string) string {
 		line("Locked", "yes")
 	}
 	if r.IsHTML {
-		line("Format", "HTML entity (cleaned HTML)")
+		line("Format", "HTML (converted to Markdown)")
 	} else {
 		line("Format", "Markdown")
 	}

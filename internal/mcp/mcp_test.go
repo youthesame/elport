@@ -422,7 +422,7 @@ func TestViewEntityInlinesImagesWithinBudget(t *testing.T) {
 	})
 	htmlRes := call(t, cs, "view_entity", map[string]any{"id": 43})
 	htmlOut := texts(htmlRes)
-	if htmlRes.IsError || !strings.Contains(htmlOut, "- Format: HTML entity (cleaned HTML)") || !strings.Contains(htmlOut, "<h2>Objective</h2><p>Clean</p>") {
+	if htmlRes.IsError || !strings.Contains(htmlOut, "- Format: HTML (converted to Markdown)") || !strings.Contains(htmlOut, `<h2 class="noisy">Objective</h2>`) || !strings.Contains(htmlOut, `<span style="color:red">Clean</span>`) {
 		t.Fatalf("html entity view: %q", htmlOut)
 	}
 }

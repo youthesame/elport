@@ -608,11 +608,14 @@ func idFromLocation(hdr http.Header) string {
 	return loc
 }
 
-func (c *Client) Create(ctx context.Context, entity, title string) (map[string]any, error) {
+func (c *Client) Create(ctx context.Context, entity, title string, contentType int) (map[string]any, error) {
+	if contentType != 1 && contentType != 2 {
+		contentType = 1
+	}
 	payload := map[string]any{
 		"title":        title,
 		"body":         "",
-		"content_type": 2,
+		"content_type": contentType,
 	}
 	hdr, data, err := c.doJSON(ctx, http.MethodPost, "/"+entity, nil, payload)
 	if err != nil {
