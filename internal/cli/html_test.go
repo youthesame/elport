@@ -20,27 +20,47 @@ import (
 	elpsync "github.com/youthesame/elport/internal/sync"
 )
 
-func TestCLINewFormatHTMLConfirmRemoteBatchAndCloneRegisteredHTML(t *testing.T) {
+func TestCLINewDefaultHTMLFormatFlagsAndCloneWorkingCopy(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 
+	var createdCTs []int
+	nextID := 77
+	entities := map[int]map[string]any{}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v2/experiments":
-			w.Header().Set("Location", "/api/v2/experiments/77")
-			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": 77})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v2/experiments/77":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id":           77,
-				"title":        "HTML Report",
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			ct := 1
+			if v, ok := body["content_type"].(float64); ok {
+				ct = int(v)
+			}
+			createdCTs = append(createdCTs, ct)
+			id := nextID
+			nextID++
+			entities[id] = map[string]any{
+				"id":           id,
+				"title":        body["title"],
 				"body":         "",
-				"content_type": 1,
+				"content_type": ct,
 				"userid":       1,
 				"team":         7,
-			})
+			}
+			w.Header().Set("Location", "/api/v2/experiments/"+strconvItoa(id))
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": id})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v2/experiments/"):
+			idStr := strings.TrimPrefix(r.URL.Path, "/api/v2/experiments/")
+			for id, doc := range entities {
+				if strconvItoa(id) == idStr {
+					_ = json.NewEncoder(w).Encode(doc)
+					return
+				}
+			}
+			http.NotFound(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -55,69 +75,60 @@ func TestCLINewFormatHTMLConfirmRemoteBatchAndCloneRegisteredHTML(t *testing.T) 
 		ClientOpts: []client.Option{client.WithRootCAs(srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs)},
 	}
 
-	docPath := filepath.Join(work, "report.md")
+	defaultDoc := filepath.Join(work, "default.md")
 	var out, errBuf bytes.Buffer
-	code := cli.RunWithEnv(context.Background(), []string{"new", "--format", "html", "-o", docPath, "HTML Report"}, nil, &out, &errBuf, env)
-	if code != cli.ExitOK {
-		t.Fatalf("new --format html failed (code=%d): stderr=%q", code, errBuf.String())
+	if code := cli.RunWithEnv(context.Background(), []string{"new", "-o", defaultDoc, "Default HTML"}, nil, &out, &errBuf, env); code != cli.ExitOK {
+		t.Fatalf("new default failed (code=%d): stderr=%q", code, errBuf.String())
 	}
-	raw, err := os.ReadFile(docPath)
+	raw, err := os.ReadFile(defaultDoc)
 	if err != nil {
 		t.Fatal(err)
 	}
 	meta, _, err := frontmatter.Parse(string(raw))
 	if err != nil {
-		t.Fatalf("Parse new doc: %v", err)
-	}
-	if meta.Values["format"] != "html" {
-		t.Fatalf("format = %#v, want \"html\"", meta.Values["format"])
-	}
-
-	out.Reset()
-	errBuf.Reset()
-	code = cli.RunWithEnv(context.Background(), []string{"push", "--confirm-remote", "abcdef012345", work}, nil, &out, &errBuf, env)
-	if code != cli.ExitError || !strings.Contains(errBuf.String(), "--confirm-remote works on one document at a time") {
-		t.Fatalf("expected batch --confirm-remote rejection, got code=%d stderr=%q", code, errBuf.String())
-	}
-
-	if err := state.Save(srv.URL, "experiments", "77", map[string]any{
-		"content_type": 1,
-		"remote_base":  "<p>Hi</p>",
-		"local_base":   "Hi\n",
-		"path":         docPath,
-	}); err != nil {
 		t.Fatal(err)
 	}
+	if meta.Has("format") {
+		t.Fatalf("default new must not write format: into frontmatter, got %#v", meta.Values)
+	}
+	saved77, _ := state.Load(srv.URL, "experiments", "77")
+	if elpsync.SavedContentType(saved77) != 1 {
+		t.Fatalf("default new state content_type = %d, want 1", elpsync.SavedContentType(saved77))
+	}
+
+	htmlDoc := filepath.Join(work, "html.md")
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.RunWithEnv(context.Background(), []string{"new", "--format", "html", "-o", htmlDoc, "Explicit HTML"}, nil, &out, &errBuf, env); code != cli.ExitOK {
+		t.Fatalf("new --format html failed (code=%d): stderr=%q", code, errBuf.String())
+	}
+	raw, _ = os.ReadFile(htmlDoc)
+	meta, _, _ = frontmatter.Parse(string(raw))
+	if meta.Values["format"] != "html" {
+		t.Fatalf("format = %#v, want html", meta.Values["format"])
+	}
+
+	mdDoc := filepath.Join(work, "md.md")
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.RunWithEnv(context.Background(), []string{"new", "--format", "markdown", "-o", mdDoc, "Explicit MD"}, nil, &out, &errBuf, env); code != cli.ExitOK {
+		t.Fatalf("new --format markdown failed (code=%d): stderr=%q", code, errBuf.String())
+	}
+	raw, _ = os.ReadFile(mdDoc)
+	meta, _, _ = frontmatter.Parse(string(raw))
+	if meta.Values["format"] != "markdown" {
+		t.Fatalf("format = %#v, want markdown", meta.Values["format"])
+	}
+	if len(createdCTs) != 3 || createdCTs[0] != 1 || createdCTs[1] != 1 || createdCTs[2] != 2 {
+		t.Fatalf("created content_types = %v, want [1 1 2]", createdCTs)
+	}
+
 	cloneOut := filepath.Join(work, "other.md")
 	out.Reset()
 	errBuf.Reset()
-	code = cli.RunWithEnv(context.Background(), []string{"clone", "77", "-o", cloneOut}, nil, &out, &errBuf, env)
-	if code != cli.ExitError {
-		t.Fatalf("expected clone on registered HTML to fail, got code=%d", code)
-	}
-	if !strings.Contains(errBuf.String(), "published in html format") || !strings.Contains(errBuf.String(), "elport diff") {
-		t.Errorf("unexpected clone error for registered HTML: %q", errBuf.String())
-	}
-	if strings.Contains(errBuf.String(), "delete its base") {
-		t.Errorf("clone error for registered HTML must not suggest deleting base: %q", errBuf.String())
-	}
-
-	if err := state.Save(srv.URL, "experiments", "77", map[string]any{
-		"pending_publish": map[string]any{
-			"target_content_type": 1,
-			"user":                1,
-			"pre_body":            "",
-			"pre_content_type":    2,
-		},
-		"path": docPath,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	out.Reset()
-	errBuf.Reset()
-	code = cli.RunWithEnv(context.Background(), []string{"clone", "77", "-o", cloneOut}, nil, &out, &errBuf, env)
-	if code != cli.ExitError || !strings.Contains(errBuf.String(), "published in html format") || strings.Contains(errBuf.String(), "delete its base") {
-		t.Fatalf("expected clone on pending_publish to protect recovery state, got code=%d stderr=%q", code, errBuf.String())
+	code := cli.RunWithEnv(context.Background(), []string{"clone", "77", "-o", cloneOut}, nil, &out, &errBuf, env)
+	if code != cli.ExitError || !strings.Contains(errBuf.String(), "already has a working copy") {
+		t.Fatalf("expected working copy refusal on clone 77, got code=%d stderr=%q", code, errBuf.String())
 	}
 }
 
@@ -276,12 +287,12 @@ func TestCLINewFormatHTMLOverlapsFirstPush(t *testing.T) {
 		t.Fatalf("first push failed (code=%d): stderr=%q", code, pushErr.String())
 	}
 	saved, err := state.Load(srv.URL, "experiments", "78")
-	if err != nil || !elpsync.IsRegisteredHTML(saved) {
-		t.Fatalf("registered HTML state must survive overlapping new --format html, got %#v (err=%v)", saved, err)
+	if err != nil || elpsync.SavedContentType(saved) != 1 || !elpsync.HasBase(saved) {
+		t.Fatalf("HTML state must survive overlapping new --format html, got %#v (err=%v)", saved, err)
 	}
 }
 
-func TestCLIPhase2TransitionsAndMetadataPull(t *testing.T) {
+func TestCLIBidirectionalHTMLSwitchPullAdoptionAndRevert(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -303,7 +314,7 @@ func TestCLIPhase2TransitionsAndMetadataPull(t *testing.T) {
 			mu.Lock()
 			resp := map[string]any{
 				"id":             90,
-				"title":          "Phase 2 CLI",
+				"title":          "BiDir CLI",
 				"body":           body,
 				"content_type":   ct,
 				"category_title": categoryTitle,
@@ -326,7 +337,7 @@ func TestCLIPhase2TransitionsAndMetadataPull(t *testing.T) {
 			}
 			resp := map[string]any{
 				"id":             90,
-				"title":          "Phase 2 CLI",
+				"title":          "BiDir CLI",
 				"body":           body,
 				"content_type":   ct,
 				"category_title": categoryTitle,
@@ -352,53 +363,55 @@ func TestCLIPhase2TransitionsAndMetadataPull(t *testing.T) {
 	}
 
 	docPath := filepath.Join(work, "report.md")
-	if err := os.WriteFile(docPath, []byte("---\nid: 90\nentity: experiments\nprofile: env\nformat: html\ntitle: Phase 2 CLI\n---\n\nInitial **md**\n"), 0o644); err != nil {
+	if err := os.WriteFile(docPath, []byte("---\nid: 90\nentity: experiments\nprofile: env\nformat: html\ntitle: BiDir CLI\n---\n\nInitial **md**\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := state.Save(srv.URL, "experiments", "90", map[string]any{
 		"remote_base":  "Initial **md**\n",
 		"local_base":   "Initial **md**\n",
 		"content_type": 2,
-		"meta_base":    map[string]any{"title": "Phase 2 CLI"},
+		"meta_base":    map[string]any{"title": "BiDir CLI"},
 		"path":         docPath,
 	}); err != nil {
 		t.Fatal(err)
 	}
 
 	var out, errBuf bytes.Buffer
-	if code := cli.RunWithEnv(context.Background(), []string{"push", docPath}, nil, &out, &errBuf, env); code != cli.ExitOK {
-		t.Fatalf("2->1 push failed (code=%d): out=%q err=%q", code, out.String(), errBuf.String())
+	if code := cli.RunWithEnv(context.Background(), []string{"push", docPath}, nil, &out, &errBuf, env); code != cli.ExitError || !strings.Contains(errBuf.String(), "format switch requires confirmation") {
+		t.Fatalf("2->1 push without --yes should require confirmation: code=%d err=%q", code, errBuf.String())
 	}
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.RunWithEnv(context.Background(), []string{"push", "--yes", docPath}, nil, &out, &errBuf, env); code != cli.ExitOK {
+		t.Fatalf("2->1 push with --yes failed (code=%d): out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	mu.Lock()
+	body = "<p>Updated <strong>web</strong></p>\n"
+	mu.Unlock()
 
 	out.Reset()
 	errBuf.Reset()
 	if code := cli.RunWithEnv(context.Background(), []string{"pull", docPath}, nil, &out, &errBuf, env); code != cli.ExitOK {
-		t.Fatalf("metadata-only pull failed (code=%d): out=%q err=%q", code, out.String(), errBuf.String())
+		t.Fatalf("HTML pull failed (code=%d): out=%q err=%q", code, out.String(), errBuf.String())
 	}
 	raw, _ := os.ReadFile(docPath)
 	meta, localBody, err := frontmatter.Parse(string(raw))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if meta.Values["category"] != "Physics" || localBody != "Initial **md**\n" {
-		t.Fatalf("unexpected doc after metadata pull: meta=%#v body=%q", meta.Values, localBody)
+	if meta.Values["category"] != "Physics" || localBody != "Updated **web**\n" {
+		t.Fatalf("unexpected doc after HTML pull: meta=%#v body=%q", meta.Values, localBody)
 	}
 
 	home2 := t.TempDir()
 	t.Setenv("HOME", home2)
 	t.Setenv("USERPROFILE", home2)
 
-	mu.Lock()
-	hCur := elpsync.ShortHash(elpsync.BodySHA256(body))
-	mu.Unlock()
-
 	out.Reset()
 	errBuf.Reset()
-	if code := cli.RunWithEnv(context.Background(), []string{"push", "--confirm-remote", hCur, docPath}, nil, &out, &errBuf, env); code != cli.ExitOK {
-		t.Fatalf("second-machine adoption failed (code=%d): out=%q err=%q", code, out.String(), errBuf.String())
-	}
-	if !strings.Contains(out.String(), "confirmed: "+srv.URL+" experiments/90 (html → html)") {
-		t.Errorf("adoption output missing confirmation details: %q", out.String())
+	if code := cli.RunWithEnv(context.Background(), []string{"push", docPath}, nil, &out, &errBuf, env); code != cli.ExitOK {
+		t.Fatalf("second-machine no-base adoption failed (code=%d): out=%q err=%q", code, out.String(), errBuf.String())
 	}
 
 	reverted := strings.Replace(string(raw), "format: html", "format: markdown", 1)
@@ -407,8 +420,8 @@ func TestCLIPhase2TransitionsAndMetadataPull(t *testing.T) {
 	}
 	out.Reset()
 	errBuf.Reset()
-	if code := cli.RunWithEnv(context.Background(), []string{"push", docPath}, nil, &out, &errBuf, env); code != cli.ExitOK {
-		t.Fatalf("1->2 revert failed (code=%d): out=%q err=%q", code, out.String(), errBuf.String())
+	if code := cli.RunWithEnv(context.Background(), []string{"push", "--yes", docPath}, nil, &out, &errBuf, env); code != cli.ExitOK {
+		t.Fatalf("1->2 revert with --yes failed (code=%d): out=%q err=%q", code, out.String(), errBuf.String())
 	}
 	if !strings.Contains(out.String(), "body updated (markdown)") {
 		t.Errorf("unexpected 1->2 revert stdout: %q", out.String())

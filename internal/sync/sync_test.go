@@ -32,10 +32,12 @@ type fakeAPI struct {
 	uploadsErr error
 }
 
-func (f *fakeAPI) Root() string                                                   { return f.root }
-func (f *fakeAPI) Me(context.Context) (map[string]any, error)                     { return nil, nil }
-func (f *fakeAPI) Info(context.Context) (map[string]any, error)                   { return f.info, nil }
-func (f *fakeAPI) Create(context.Context, string, string) (map[string]any, error) { return nil, nil }
+func (f *fakeAPI) Root() string                                 { return f.root }
+func (f *fakeAPI) Me(context.Context) (map[string]any, error)   { return nil, nil }
+func (f *fakeAPI) Info(context.Context) (map[string]any, error) { return f.info, nil }
+func (f *fakeAPI) Create(context.Context, string, string, int) (map[string]any, error) {
+	return nil, nil
+}
 func (f *fakeAPI) Patch(context.Context, string, int, map[string]any) (map[string]any, error) {
 	return nil, nil
 }

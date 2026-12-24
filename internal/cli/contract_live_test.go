@@ -261,10 +261,6 @@ func pngBytes(t *testing.T, shade uint8) []byte {
 	return buf.Bytes()
 }
 
-func confirmHash(body string) string {
-	return sync.ShortHash(sync.BodySHA256(body))
-}
-
 func sha256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
@@ -305,7 +301,7 @@ func TestLiveContract(t *testing.T) {
 		}
 	})
 
-	t.Run("push refuses a locked entity even with --force and --confirm-remote", func(t *testing.T) {
+	t.Run("push refuses a locked entity even with --force", func(t *testing.T) {
 		owner := target.user(t, target.ownerKey)
 		work := t.TempDir()
 		doc := filepath.Join(work, "report.md")
@@ -322,8 +318,6 @@ func TestLiveContract(t *testing.T) {
 		}
 		owner.mustFail(t, work, "is locked", "push", doc)
 		owner.mustFail(t, work, "is locked", "push", "--force", doc)
-		owner.mustFail(t, work, "is locked", "push", "--confirm-remote", confirmHash(before), doc)
-		owner.mustFail(t, work, "is locked", "push", "--force", "--confirm-remote", confirmHash(before), doc)
 		if got := owner.get(t, eid); field(got, "body") != before || field(got, "locked") != "1" {
 			t.Fatalf("refused push mutated the locked entity: %v", got)
 		}
@@ -382,7 +376,7 @@ func TestLiveContract(t *testing.T) {
 		fig := pngBytes(t, 200)
 		writeFile(t, filepath.Join(work, "fig.png"), fig)
 		body := "# Markdown contract\n\nSee the figure.\n\n![fig](fig.png)\n"
-		writeFile(t, doc, []byte("---\ntitle: Markdown contract\n---\n"+body))
+		writeFile(t, doc, []byte("---\ntitle: Markdown contract\nformat: markdown\n---\n"+body))
 
 		owner.mustRun(t, work, "push", doc)
 		eid := docID(t, doc)
@@ -460,20 +454,45 @@ func TestLiveContract(t *testing.T) {
 		if ups := owner.uploads(t, eid); len(ups) != 2 {
 			t.Fatalf("push from the clone duplicated attachments: %d uploads", len(ups))
 		}
+
+		clonedMeta, _ := readDoc(t, cloned)
+		if clonedMeta.Has("format") {
+			t.Fatalf("cloned markdown doc must omit format: to follow server, got %#v", clonedMeta.Values)
+		}
+		owner.patch(t, eid, map[string]any{"body": ""})
+		second.mustFail(t, cloneDir, "remote changed", "push", cloned)
+		if got := owner.get(t, eid); field(got, "content_type") != "2" {
+			t.Fatalf("cleared existing markdown entity must stay content_type=2, got %v", got["content_type"])
+		}
+		second.mustRun(t, cloneDir, "push", "--force", cloned)
+		if got := owner.get(t, eid); field(got, "content_type") != "2" {
+			t.Fatalf("force push on existing markdown entity with omitted format must stay content_type=2, got %v", got["content_type"])
+		}
 	})
 
-	t.Run("html publish survives Filter::body and guards conflicts", func(t *testing.T) {
+	t.Run("default html bidirectional sync survives Filter::body TinyMCE noise merge and security", func(t *testing.T) {
 		owner := target.user(t, target.ownerKey)
 		work := t.TempDir()
 		doc := filepath.Join(work, "report.md")
-		writeFile(t, filepath.Join(work, "fig.png"), pngBytes(t, 90))
-		owner.mustRun(t, work, "new", "--format", "html", "-o", doc, "HTML contract")
+		figData := pngBytes(t, 90)
+		writeFile(t, filepath.Join(work, "fig.png"), figData)
+		owner.mustRun(t, work, "new", "-o", doc, "HTML contract")
 		eid := docID(t, doc)
+		initMeta, _ := readDoc(t, doc)
+		if initMeta.Has("format") {
+			t.Fatalf("default elport new must not write format: into frontmatter, got %#v", initMeta.Values)
+		}
+		if got := owner.get(t, eid); field(got, "content_type") != "1" {
+			t.Fatalf("default elport new content_type = %v, want 1", got["content_type"])
+		}
+
 		body := "# HTML contract\n\n" +
+			"<!-- keep local note -->\n" +
 			"<figure><img src=\"fig.png\" width=\"60%\"><figcaption>Figure 1: H<sub>2</sub>O</figcaption></figure>\n\n" +
 			"Yield x<sup>2</sup> with <s>old</s> value and inline $\\eta = 1 - e^{-kt}$ math, price \\$100.\n\n" +
 			"| a | b |\n|---|---|\n| 1<br>2 | 3 |\n\n" +
-			"```python\nx = \"$5\"\nif x < 1:\n    print(x)\n```\n"
+			"```python\nx = \"$5\"\nif x < 1:\n    print(x)\n```\n\n" +
+			"Tail paragraph.\n"
 		replaceBody(t, doc, body)
 
 		owner.mustRun(t, work, "push", doc)
@@ -506,41 +525,91 @@ func TestLiveContract(t *testing.T) {
 			t.Fatalf("re-push of an unchanged html document changed the body:\n%s\n%s", stored, got)
 		}
 
+		ups := owner.uploads(t, eid)
+		tinyRel := fmt.Sprintf("app/download.php?name=%s&f=%s&storage=%s",
+			url.QueryEscape(field(ups[0], "real_name")),
+			url.QueryEscape(field(ups[0], "long_name")),
+			field(ups[0], "storage"))
+		absPrefix := target.url + "/app/download.php?"
+		tinyBody := stored
+		if idx := strings.Index(tinyBody, absPrefix); idx >= 0 {
+			end := strings.IndexByte(tinyBody[idx:], '"')
+			if end > 0 {
+				tinyBody = tinyBody[:idx] + tinyRel + tinyBody[idx+end:]
+			}
+		}
+		owner.patch(t, eid, map[string]any{"body": tinyBody})
+		res = owner.mustRun(t, work, "status", doc)
+		if !strings.Contains(res.stdout, "remote: unchanged") {
+			t.Fatalf("TinyMCE relative URL rewrite should be treated as unchanged: %s", res)
+		}
+
 		peer := target.user(t, target.peerKey)
 		peerDir := t.TempDir()
 		peerDoc := filepath.Join(peerDir, "report.md")
-		writeFile(t, peerDoc, []byte(fmt.Sprintf("---\nid: %d\nformat: html\ntitle: HTML contract\n---\n# Peer takeover\n", eid)))
-		peer.mustFail(t, peerDir, "owned by another user", "push", "--confirm-remote", confirmHash(stored), peerDoc)
-		peer.mustFail(t, peerDir, "owned by another user", "push", "--force", peerDoc)
-		if got := field(owner.get(t, eid), "body"); got != stored {
-			t.Fatalf("peer adoption attempt mutated the remote body")
+		peer.mustRun(t, peerDir, "clone", strconv.Itoa(eid), "-o", peerDoc)
+		if _, peerBody := readDoc(t, peerDoc); !strings.Contains(peerBody, "HTML contract") || !strings.Contains(peerBody, "fig.png") {
+			t.Fatalf("peer clone of HTML entity failed: %q", peerBody)
+		}
+		if gotFig, err := os.ReadFile(filepath.Join(peerDir, "fig.png")); err != nil || !bytes.Equal(gotFig, figData) {
+			t.Fatalf("peer clone did not download fig.png byte-for-byte: %v", err)
 		}
 
-		webEdit := stored + "<p>edited in the Web UI</p>"
+		webEdit := field(owner.get(t, eid), "body") + "<p>edited in the Web UI</p>"
 		owner.patch(t, eid, map[string]any{"body": webEdit})
 		edited := field(owner.get(t, eid), "body")
-		replaceBody(t, doc, body+"\nedited in the Web UI\n")
 		res = owner.mustRun(t, work, "status", doc)
 		if !strings.Contains(res.stdout, "remote: changed") {
 			t.Fatalf("status should notice the Web UI edit: %s", res)
 		}
-		owner.mustFail(t, work, "--confirm-remote "+confirmHash(edited), "push", doc)
-		owner.mustFail(t, work, "--force does not override HTML conflicts", "push", "--force", doc)
-		owner.mustFail(t, work, "re-run with --confirm-remote "+confirmHash(edited), "push", "--confirm-remote", confirmHash(stored), doc)
+		owner.mustFail(t, work, "remote changed", "push", "-n", doc)
 		if got := field(owner.get(t, eid), "body"); got != edited {
 			t.Fatalf("refused html push mutated the remote body")
 		}
-		owner.mustRun(t, work, "push", "--confirm-remote", confirmHash(edited), doc)
-		final := field(owner.get(t, eid), "body")
-		if !strings.Contains(final, "edited in the Web UI") || final == edited {
-			t.Fatalf("confirmed push did not publish the ported local edit:\n%s", final)
+		owner.mustRun(t, work, "pull", doc)
+		_, pulledBody := readDoc(t, doc)
+		if !strings.Contains(pulledBody, "edited in the Web UI") || !strings.Contains(pulledBody, "<!-- keep local note -->") {
+			t.Fatalf("pull did not bring back Web UI HTML edit while preserving local comment:\n%s", pulledBody)
 		}
 		res = owner.mustRun(t, work, "status", work)
 		if !strings.Contains(res.stdout, "1 "+sync.UpToDate) {
-			t.Fatalf("status after confirmed push should be up to date: %s", res)
+			t.Fatalf("status after html pull should be up to date: %s", res)
 		}
 		if res := owner.mustRun(t, work, "diff", doc); res.stdout != "" {
-			t.Fatalf("diff after confirmed push should be empty: %s", res)
+			t.Fatalf("diff after html pull should be empty: %s", res)
+		}
+
+		curRemote := field(owner.get(t, eid), "body")
+		owner.patch(t, eid, map[string]any{"body": strings.Replace(curRemote, "edited in the Web UI", "edited again in Web UI", 1)})
+		replaceBody(t, doc, strings.Replace(pulledBody, "# HTML contract", "# HTML contract merged", 1))
+		owner.mustFail(t, work, "remote changed", "push", doc)
+		owner.mustRun(t, work, "merge", doc)
+		owner.mustRun(t, work, "push", doc)
+		mergedRemote := field(owner.get(t, eid), "body")
+		if !strings.Contains(mergedRemote, "HTML contract merged") || !strings.Contains(mergedRemote, "edited again in Web UI") {
+			t.Fatalf("merged HTML push missing edits:\n%s", mergedRemote)
+		}
+
+		secWork := t.TempDir()
+		secDoc := filepath.Join(secWork, "report.md")
+		writeFile(t, filepath.Join(secWork, "secret.csv"), []byte("topsecret,1\n"))
+		status, hdr, _ := owner.raw(t, http.MethodPost, "/experiments", `{"title":"Remote HTML secret","content_type":1}`)
+		if status != http.StatusCreated {
+			t.Fatalf("POST secret experiment = %d", status)
+		}
+		loc := strings.TrimRight(hdr.Get("Location"), "/")
+		secID, err := strconv.Atoi(loc[strings.LastIndexByte(loc, '/')+1:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner.patch(t, secID, map[string]any{
+			"content_type": 1,
+			"body":         `<figure><figcaption>[x](secret.csv)</figcaption></figure><p style="color:red;">![x](secret.csv)</p><p><a href="secret.csv">s</a></p>`,
+		})
+		owner.mustRun(t, secWork, "clone", strconv.Itoa(secID), "-o", secDoc)
+		owner.mustRun(t, secWork, "push", "--force", secDoc)
+		if ups := owner.uploads(t, secID); len(ups) != 0 {
+			t.Fatalf("remote HTML paths must NEVER authorize uploading local secret.csv, got %d upload(s): %v", len(ups), ups)
 		}
 	})
 }

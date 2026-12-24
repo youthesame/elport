@@ -209,8 +209,8 @@ func TestInterruptedCreateKeepsTrackedPath(t *testing.T) {
 		fail   func(*writeFakeAPI)
 	}{
 		{"html-upload", "format: html\n", func(a *writeFakeAPI) { a.failUploadOnce = true }},
-		{"html-first-get", "format: html\n", func(a *writeFakeAPI) { a.failGetOnce = true }},
-		{"markdown-provisional", "", func(a *writeFakeAPI) { a.failPatchOnce = true }},
+		{"html-provisional", "", func(a *writeFakeAPI) { a.failPatchOnce = true }},
+		{"markdown-provisional", "format: markdown\n", func(a *writeFakeAPI) { a.failPatchOnce = true }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -230,11 +230,7 @@ func TestInterruptedCreateKeepsTrackedPath(t *testing.T) {
 			}
 			assertIdentity(t, "experiments", "42", docPath)
 			saved, _ := state.Load(trackedBase, "experiments", "42")
-			if tc.header != "" {
-				if _, hasPP := sync.PendingPublish(saved); sync.HasBase(saved) || sync.IsRegisteredHTML(saved) || hasPP {
-					t.Fatalf("interrupted html create must leave sparse state, got %#v", saved)
-				}
-			} else if saved["pending_create"] != true {
+			if saved["pending_create"] != true {
 				t.Fatalf("expected pending_create, got %#v", saved)
 			}
 

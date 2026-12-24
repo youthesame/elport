@@ -115,7 +115,7 @@ On `push`, elport uploads every referenced local file and rewrites paths to eLab
 |---|---|---|
 | `id` | Positive integer | Assigned by `new` or the first `push`; do not hand-edit. |
 | `entity` | `experiments` \| `items` | Defaults to `experiments`. |
-| `format` | `markdown` \| `html` | Defaults to `markdown`; `html` is one-way publish (see below). |
+| `format` | `html` \| `markdown` | Optional; new entities default to `html`, existing entities follow the server mode. |
 | `title` | String | Defaults to the file name on creation. |
 | `tags` | List (or single value) | Add-only; `pull` merges the union of local and remote tags (remove in the Web UI). |
 | `category` | ID or existing name | elport never creates a new category. |
@@ -126,8 +126,8 @@ On `push`, elport uploads every referenced local file and rewrites paths to eLab
 | `attachments` | List of local paths | Files to upload as attachments without referencing them in the body. |
 
 - **Sync rules**: `push` sends only keys edited since the last sync, so untouched or removed keys keep their remote values. Unknown keys are rejected.
-- **`format: markdown` (default)**: sends raw Markdown with two-way `push`/`pull`/`merge`. eLabFTW 5.x renders inline HTML such as `<figure>` in Markdown bodies, whereas eLabFTW 6.x strips raw HTML from Markdown bodies.
-- **`format: html` (one-way publish)**: create with `elport new --format html "<title>"` (or add to an existing synced Markdown document). `push` renders Markdown to HTML while preserving `<figure>`, `<img width>`, `<sub>`/`<sup>`, `<s>`, table `<br>`, and `$...$` math. `pull` updates front matter only; if edited in the Web UI, review with `elport diff` and run `elport push --confirm-remote <hash>`. Set `format: markdown` explicitly to revert.
+- **`format: html`**: default for new entities. `push` renders local Markdown and inline HTML such as `<figure>`, `<img width>`, `<sub>`/`<sup>`, `<s>`, table `<br>`, and `$...$` math to HTML, while `pull`, `clone`, `diff`, `merge`, and `view` reverse-convert HTML back to `.md` and preserve unchanged local Markdown blocks.
+- **`format: markdown`**: syncs raw Markdown directly with `push`, `pull`, and `merge`. Leaving `format:` omitted on an existing entity follows the server mode and stops if it disagrees with the local base. Setting `format:` explicitly to switch a non-empty entity prompts for confirmation, or proceeds with `--yes` non-interactively.
 
 </details>
 
@@ -206,7 +206,7 @@ Document commands default to `report.md`, and sync commands also accept a direct
 
 Detailed references ship inside the binary so they always match your installed version:
 
-- `elport help documents`: front matter, references, attachments, `format: html`, and entity links ([source](internal/help/documents.md))
+- `elport help documents`: front matter, references, attachments, `format:`, and entity links ([source](internal/help/documents.md))
 - `elport help workflow`: sync loop, conflicts, `pull`, and `fetch` ([source](internal/help/workflow.md))
 - `elport help agents`: agent workflows, confirmation rules, and untrusted remote content ([source](internal/help/agents.md))
 

@@ -18,6 +18,7 @@ import (
 	"github.com/youthesame/elport/internal/config"
 	"github.com/youthesame/elport/internal/frontmatter"
 	"github.com/youthesame/elport/internal/fsx"
+	"github.com/youthesame/elport/internal/plan"
 	"github.com/youthesame/elport/internal/state"
 	"github.com/youthesame/elport/internal/transclude"
 )
@@ -84,17 +85,48 @@ func raiseConflict(
 	ctx context.Context,
 	docPath string,
 	remoteBody RemoteBody,
+	remoteCT int,
 	saved map[string]any,
 	uploads []transclude.Upload,
 	remote *Remote,
+	cfg *config.Data,
 	message string,
 	stderr io.Writer,
 ) error {
-	revUploads := ReversibleUploads(uploads)
-	written := savedDocLinks(saved)
-	remoteSource, remoteUsed := transclude.Reverse(transclude.Relink(string(remoteBody), written), revUploads, remote.BaseURL)
+	raw, err := os.ReadFile(docPath)
+	if err != nil {
+		return err
+	}
+	if !utf8.Valid(raw) {
+		return fmt.Errorf("document is not valid UTF-8: %s", docPath)
+	}
+	normalized := strings.ReplaceAll(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\r", "\n")
+	meta, _, err := frontmatter.Parse(normalized)
+	if err != nil {
+		return err
+	}
+	explicitAtts := metaAttachments(meta)
+
+	docDir := filepath.Dir(docPath)
+	liftedRemote, err := liftRemoteForSync(remoteBody, remoteCT, saved, uploads, docDir, remote.BaseURL, HasBase(saved) && savedBaseContentType(saved) == remoteCT, cfg, explicitAtts)
+	if err != nil {
+		return err
+	}
+	remoteSource := liftedRemote.source
+	remoteOutgoing := liftedRemote.outgoing
+	remoteUsed := liftedRemote.used
 	baseSource := strField(saved, "local_base")
-	_, baseUsed := transclude.Reverse(transclude.Relink(strField(saved, "remote_base"), written), revUploads, remote.BaseURL)
+
+	var baseUsed []transclude.Upload
+	liftedBase, berr := liftRemoteForSync(RemoteBody(strField(saved, "remote_base")), savedBaseContentType(saved), saved, uploads, docDir, remote.BaseURL, false, cfg, explicitAtts)
+	if berr == nil {
+		baseUsed = liftedBase.used
+		if remoteCT == 1 && HasBase(saved) && savedBaseContentType(saved) == 1 && liftedRemote.lossyConflict {
+			baseSource = liftedBase.fullSource
+			remoteSource = liftedRemote.fullSource
+			remoteOutgoing = liftedRemote.fullOutgoing
+		}
+	}
 
 	remoteUsedSet := map[string]bool{}
 	var used []transclude.Upload
@@ -135,22 +167,8 @@ func raiseConflict(
 		return err
 	}
 
-	raw, err := os.ReadFile(docPath)
-	if err != nil {
-		return err
-	}
-	if !utf8.Valid(raw) {
-		return fmt.Errorf("document is not valid UTF-8: %s", docPath)
-	}
-	normalized := strings.ReplaceAll(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\r", "\n")
-	meta, _, err := frontmatter.Parse(normalized)
-	if err != nil {
-		return err
-	}
-
 	remoteSidecarContent := frontmatter.Render(meta, remoteSource)
 	baseSidecarContent := frontmatter.Render(meta, baseSource)
-	docDir := filepath.Dir(docPath)
 	if err := rejectExistingSidecars(docDir, []sidecarWrite{
 		{name: filepath.Base(sidecar), content: remoteSidecarContent},
 		{name: filepath.Base(baseSidecar), content: baseSidecarContent},
@@ -174,12 +192,24 @@ func raiseConflict(
 		_, _ = fmt.Fprintf(stderr, "git merge-file -- %s %s %s\n", shellQuote(docPath), shellQuote(baseSidecar), shellQuote(sidecar))
 	}
 
-	updated := make(map[string]any, len(saved)+2)
+	updated := make(map[string]any, len(saved)+3)
 	for k, v := range saved {
 		updated[k] = v
 	}
 	updated["pending_remote"] = string(remoteBody)
-	remembered := rememberRemotePaths(saved, strField(saved, "pending_remote"))
+	updated["pending_remote_ct"] = remoteCT
+	updated["pending_local"] = remoteSource
+	updated["pending_outgoing"] = remoteOutgoing
+	delete(updated, "pending_create")
+	delete(updated, "body_sent")
+	delete(updated, "pending_body")
+	delete(updated, "pending_body_ct")
+	remembered := rememberRemotePathsForSources(
+		saved,
+		remote.BaseURL,
+		liftedRemote.remotePaths,
+		plan.RemoteSource{Body: strField(saved, "pending_remote"), ContentType: pendingRemoteContentType(saved)},
+	)
 	if len(remembered) > 0 {
 		updated["remote_paths"] = remembered
 	}
@@ -205,17 +235,38 @@ func promotePendingRemote(baseURL, entity string, eid int, hasID bool, remoteSou
 	if !hasKey(saved, "pending_remote") {
 		return nil
 	}
+	pendingCT := pendingRemoteContentType(saved)
 	updated := make(map[string]any, len(saved)+1)
 	for k, v := range saved {
 		updated[k] = v
 	}
 	updated["remote_base"] = strField(saved, "pending_remote")
-	updated["local_base"] = remoteSource
-	updated["content_type"] = 2
+	if hasKey(saved, "pending_local") {
+		updated["local_base"] = strField(saved, "pending_local")
+	} else {
+		updated["local_base"] = remoteSource
+	}
+	if hasKey(saved, "pending_outgoing") {
+		updated["outgoing_base"] = strField(saved, "pending_outgoing")
+	} else {
+		delete(updated, "outgoing_base")
+	}
+	updated["content_type"] = pendingCT
 	delete(updated, "pending_remote")
+	delete(updated, "pending_remote_ct")
+	delete(updated, "pending_local")
+	delete(updated, "pending_outgoing")
 	delete(updated, "pending_create")
 	delete(updated, "body_sent")
-	remembered := rememberRemotePaths(saved, strField(saved, "remote_base"))
+	delete(updated, "pending_body")
+	delete(updated, "pending_body_ct")
+	remembered := rememberRemotePathsForSources(
+		saved,
+		baseURL,
+		nil,
+		plan.RemoteSource{Body: strField(saved, "remote_base"), ContentType: savedBaseContentType(saved)},
+		plan.RemoteSource{Body: strField(saved, "pending_remote"), ContentType: pendingCT},
+	)
 	if len(remembered) > 0 {
 		updated["remote_paths"] = remembered
 	}
@@ -277,15 +328,6 @@ func MergeDocument(ctx context.Context, doc *Document, cfg *config.Data, profile
 }
 
 func mergeDocument(ctx context.Context, docPath string, doc *Document, docErr error, cfg *config.Data, profile string, resolved bool, stdout io.Writer) error {
-	if docErr == nil && doc.HasID {
-		if _, baseURL, _, berr := config.BaseTarget(cfg, profile, metaProfile(doc.Meta)); berr == nil {
-			if saved, serr := state.Load(baseURL, doc.Entity, strconv.Itoa(doc.ID)); serr == nil && saved != nil {
-				if _, hasPP := PendingPublish(saved); IsRegisteredHTML(saved) || hasPP {
-					return fmt.Errorf("%s/%d is published in html format; merge is not used for HTML documents (inspect changes with 'elport diff' and re-run 'elport push --confirm-remote <hash>')", doc.Entity, doc.ID)
-				}
-			}
-		}
-	}
 	basePath := BaseSidecarPath(docPath)
 	remotePath := SidecarPath(docPath)
 	_, baseErr := os.Stat(basePath)

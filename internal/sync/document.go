@@ -38,14 +38,6 @@ var EntityPages = map[string]string{
 
 var SyncedMetaKeys = []string{"title", "category", "status", "read", "write"}
 
-type HtmlEntityError struct {
-	Msg string
-}
-
-func (e HtmlEntityError) Error() string {
-	return e.Msg
-}
-
 type Document struct {
 	Path    string
 	Meta    frontmatter.Meta
@@ -120,11 +112,15 @@ func SaveState(baseURL, entity string, eid int, docPath string, data map[string]
 	return state.Save(baseURL, entity, strconv.Itoa(eid), out)
 }
 
-func MarkCreated(baseURL, entity string, eid int, bodySent bool, docPath string) error {
+func MarkCreated(baseURL, entity string, eid int, bodySent bool, docPath string, contentType int) error {
+	if contentType != 1 && contentType != 2 {
+		contentType = 1
+	}
 	return SaveState(baseURL, entity, eid, docPath, map[string]any{
 		"remote_base":    "",
 		"local_base":     "",
 		"meta_base":      map[string]any{},
+		"content_type":   contentType,
 		"pending_create": true,
 		"body_sent":      bodySent,
 	})
@@ -479,19 +475,6 @@ func CheckWorkingCopy(saved map[string]any, docPath, entity string, eid int) err
 func IsHTML(remoteDoc map[string]any) bool {
 	ct, ok := intField(remoteDoc, "content_type")
 	return ok && ct == 1
-}
-
-func RefuseHTML(remoteDoc map[string]any, entity string, eid int) error {
-	if IsHTML(remoteDoc) && strings.TrimSpace(strField(remoteDoc, "body")) != "" {
-		opt := ""
-		if entity == "items" {
-			opt = " --entity items"
-		}
-		return HtmlEntityError{
-			Msg: fmt.Sprintf("%s/%d is an HTML entity (written in the rich text editor); elport only reads those: elport view %d%s -o DIR", entity, eid, eid, opt),
-		}
-	}
-	return nil
 }
 
 func IsHiddenUpload(u transclude.Upload) bool {

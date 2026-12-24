@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -39,27 +38,22 @@ type leanDoc struct {
 	Order   []string `json:"order"`
 }
 
-type leanPendingPublish struct {
-	TargetCT int    `json:"targetCT"`
-	User     string `json:"user"`
-	PreBody  string `json:"preBody"`
-	PreCT    int    `json:"preCT"`
-}
-
 type leanSaved struct {
-	HasBase          bool                `json:"hasBase"`
-	LocalBase        string              `json:"localBase"`
-	RemoteBase       string              `json:"remoteBase"`
-	ContentType      int                 `json:"contentType"`
-	MetaRev          int                 `json:"metaRev"`
-	PendingCreate    bool                `json:"pendingCreate"`
-	BodySent         bool                `json:"bodySent"`
-	PendingRemote    *string             `json:"pendingRemote"`
-	RememberedSecret bool                `json:"rememberedSecret"`
-	PendingPublish   *leanPendingPublish `json:"pendingPublish"`
-	AttFig           bool                `json:"attFig"`
-	AttSecret        bool                `json:"attSecret"`
-	DocLinks         string              `json:"docLinks"`
+	HasBase          bool    `json:"hasBase"`
+	LocalBase        string  `json:"localBase"`
+	RemoteBase       string  `json:"remoteBase"`
+	ContentType      int     `json:"contentType"`
+	MetaRev          int     `json:"metaRev"`
+	PendingCreate    bool    `json:"pendingCreate"`
+	BodySent         bool    `json:"bodySent"`
+	PendingBody      *string `json:"pendingBody"`
+	PendingBodyCT    int     `json:"pendingBodyCT"`
+	PendingRemote    *string `json:"pendingRemote"`
+	PendingRemoteCT  int     `json:"pendingRemoteCT"`
+	RememberedSecret bool    `json:"rememberedSecret"`
+	AttFig           bool    `json:"attFig"`
+	AttSecret        bool    `json:"attSecret"`
+	DocLinks         string  `json:"docLinks"`
 }
 
 type leanRemote struct {
@@ -67,7 +61,6 @@ type leanRemote struct {
 	Body    string `json:"body"`
 	Locked  bool   `json:"locked"`
 	IsHTML  bool   `json:"isHtml"`
-	Owner   string `json:"owner"`
 	MetaRev int    `json:"metaRev"`
 	Fig     bool   `json:"fig"`
 	Secret  bool   `json:"secret"`
@@ -87,14 +80,12 @@ type leanSidecar struct {
 
 type leanState struct {
 	Doc            leanDoc      `json:"doc"`
-	User           string       `json:"user"`
 	PathTracked    bool         `json:"pathTracked"`
 	Saved          leanSaved    `json:"saved"`
 	Remote         leanRemote   `json:"remote"`
 	RemoteSidecar  *leanSidecar `json:"remoteSidecar"`
 	BaseSidecar    *leanSidecar `json:"baseSidecar"`
 	SecretUploaded bool         `json:"secretUploaded"`
-	CreateHTML     bool         `json:"createHtml"`
 }
 
 type leanStep struct {
@@ -115,31 +106,25 @@ type leanFault struct {
 	Body   string
 	IsHTML bool
 	Locked bool
-	Owner  string
 }
 
 type leanEvent struct {
-	Kind    string
-	Body    string
-	Format  string
-	Flag    bool
-	User    string
-	Force   bool
-	Confirm *string
-	Fault   leanFault
+	Kind      string
+	Body      string
+	Format    string
+	Flag      bool
+	Force     bool
+	AssumeYes bool
+	Fault     leanFault
 }
 
 var leanEventArg = map[string]string{
-	"localEdit":     "body",
-	"setFormat":     "format",
-	"setListed":     "listed",
-	"switchMachine": "user",
-	"switchUser":    "user",
-	"webEdit":       "body",
-	"webSetLock":    "locked",
-	"webSetHtml":    "html",
-	"webSetOwner":   "newOwner",
-	"setCreateHtml": "html",
+	"localEdit":  "body",
+	"setFormat":  "format",
+	"setListed":  "listed",
+	"webEdit":    "body",
+	"webSetLock": "locked",
+	"webSetHtml": "html",
 }
 
 func (ev leanEvent) encode() any {
@@ -148,20 +133,14 @@ func (ev leanEvent) encode() any {
 		return map[string]any{ev.Kind: map[string]any{"body": ev.Body}}
 	case "setFormat":
 		return map[string]any{ev.Kind: map[string]any{"format": ev.Format}}
-	case "setListed", "webSetLock", "webSetHtml", "setCreateHtml":
+	case "setListed", "webSetLock", "webSetHtml":
 		return map[string]any{ev.Kind: map[string]any{leanEventArg[ev.Kind]: ev.Flag}}
-	case "switchMachine", "switchUser", "webSetOwner":
-		return map[string]any{ev.Kind: map[string]any{leanEventArg[ev.Kind]: ev.User}}
 	case "push":
 		var fault any = ev.Fault.Kind
 		if ev.Fault.Kind == "concurrentEdit" {
-			fault = map[string]any{"concurrentEdit": map[string]any{"body": ev.Fault.Body, "isHtml": ev.Fault.IsHTML, "locked": ev.Fault.Locked, "newOwner": ev.Fault.Owner}}
+			fault = map[string]any{"concurrentEdit": map[string]any{"body": ev.Fault.Body, "isHtml": ev.Fault.IsHTML, "locked": ev.Fault.Locked}}
 		}
-		var confirm any
-		if ev.Confirm != nil {
-			confirm = *ev.Confirm
-		}
-		return map[string]any{"push": map[string]any{"force": ev.Force, "confirm": confirm, "fault": fault}}
+		return map[string]any{"push": map[string]any{"force": ev.Force, "assumeYes": ev.AssumeYes, "fault": fault}}
 	default:
 		return ev.Kind
 	}
@@ -190,26 +169,23 @@ func decodeLeanEvent(raw json.RawMessage) (leanEvent, error) {
 			get("body", &ev.Body)
 		case "setFormat":
 			get("format", &ev.Format)
-		case "setListed", "webSetLock", "webSetHtml", "setCreateHtml":
+		case "setListed", "webSetLock", "webSetHtml":
 			get(leanEventArg[k], &ev.Flag)
-		case "switchMachine", "switchUser", "webSetOwner":
-			get(leanEventArg[k], &ev.User)
 		case "push":
 			get("force", &ev.Force)
-			get("confirm", &ev.Confirm)
+			get("assumeYes", &ev.AssumeYes)
 			var fs string
 			if json.Unmarshal(args["fault"], &fs) == nil {
 				ev.Fault.Kind = fs
 			} else {
 				var fo map[string]struct {
-					Body     string `json:"body"`
-					IsHTML   bool   `json:"isHtml"`
-					Locked   bool   `json:"locked"`
-					NewOwner string `json:"newOwner"`
+					Body   string `json:"body"`
+					IsHTML bool   `json:"isHtml"`
+					Locked bool   `json:"locked"`
 				}
 				get("fault", &fo)
 				for fk, fv := range fo {
-					ev.Fault = leanFault{Kind: fk, Body: fv.Body, IsHTML: fv.IsHTML, Locked: fv.Locked, Owner: fv.NewOwner}
+					ev.Fault = leanFault{Kind: fk, Body: fv.Body, IsHTML: fv.IsHTML, Locked: fv.Locked}
 				}
 			}
 		default:
@@ -227,15 +203,28 @@ func normalizeLeanEffect(raw json.RawMessage) string {
 	if json.Unmarshal(raw, &s) == nil {
 		return s
 	}
-	var obj map[string]struct {
-		ContentType int    `json:"contentType"`
-		Body        string `json:"body"`
-	}
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	var rawObj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawObj); err != nil {
 		return "?" + string(raw)
 	}
-	p := obj["patchEntity"]
-	return fmt.Sprintf("patchEntity:%d:%s", p.ContentType, p.Body)
+	if pRaw, ok := rawObj["patchEntity"]; ok {
+		var p struct {
+			ContentType int    `json:"contentType"`
+			Body        string `json:"body"`
+		}
+		if err := json.Unmarshal(pRaw, &p); err == nil {
+			return fmt.Sprintf("patchEntity:%d:%s", p.ContentType, p.Body)
+		}
+	}
+	if cRaw, ok := rawObj["createEntity"]; ok {
+		var c struct {
+			ContentType int `json:"contentType"`
+		}
+		if err := json.Unmarshal(cRaw, &c); err == nil {
+			return fmt.Sprintf("createEntity:%d", c.ContentType)
+		}
+	}
+	return "?" + string(raw)
 }
 
 func normalizeLeanEffects(raws []json.RawMessage) []string {
@@ -250,7 +239,10 @@ const (
 	leanBase        = "https://e.example"
 	leanWebHTML1    = "<p>web html 1</p>\n"
 	leanWebHTML2    = "<p>web html 2</p>\n"
+	leanWebMD1      = "web html 1\n"
+	leanWebMD2      = "web html 2\n"
 	leanBacktickSec = "<p>`<img src=\"secret.csv\">`</p>\n"
+	leanBacktickMD  = "\\`![](secret.csv)\\`\n"
 )
 
 type leanTB interface {
@@ -267,20 +259,6 @@ type leanHarness struct {
 	curID   int
 	homes   int
 	history []string
-}
-
-func userIDFor(user string) json.Number {
-	if user == "collab" {
-		return json.Number("2")
-	}
-	return json.Number("1")
-}
-
-func userFromID(v any) string {
-	if fmt.Sprint(v) == "2" {
-		return "collab"
-	}
-	return "owner"
 }
 
 func newLeanHarness(tb leanTB, root string) *leanHarness {
@@ -380,10 +358,13 @@ func (h *leanHarness) uploadURL(key, name string) string {
 
 func leanEmbedsFig(sym string) bool {
 	switch sym {
-	case "", "web_html_1", "web_html_2", "bt_html_secret":
-		return false
+	case "v1|norm", "v1|comment_norm", "v2|norm", "v3|norm", "link_secret|norm", "link_secret|norm_url",
+		"v1|html", "v1|html_raw", "v1|html_comment", "v1|html_comment_raw",
+		"v2|html", "v2|html_raw", "v3|html", "v3|html_raw",
+		"link_secret|html", "link_secret|html_url", "link_secret|html_raw", "link_secret|html_raw_url":
+		return true
 	}
-	return true
+	return false
 }
 
 func (h *leanHarness) ensureFig(key string) {
@@ -410,8 +391,16 @@ func (h *leanHarness) concreteLocal(sym string) string {
 		return ""
 	case "v1", "v2", "v3":
 		return sym + " ![a](fig.png)\n"
+	case "v1|comment":
+		return "<!-- keep -->\nv1 ![a](fig.png)\n"
 	case "link_secret":
 		return "[s](secret.csv) ![a](fig.png)\n"
+	case "web_1":
+		return leanWebMD1
+	case "web_2":
+		return leanWebMD2
+	case "bt_secret_md":
+		return leanBacktickMD
 	}
 	h.tb.Fatalf("no concrete local body for %q", sym)
 	return ""
@@ -436,6 +425,8 @@ func (h *leanHarness) concreteRemote(key, sym string) (string, bool) {
 		switch s {
 		case "v1", "v2", "v3":
 			return s + " ![a](" + fig + ")\n", true
+		case "v1|comment":
+			return "<!-- keep -->\nv1 ![a](" + fig + ")\n", true
 		case "link_secret":
 			return "[s](secret.csv) ![a](" + fig + ")\n", true
 		case "link_secret_url":
@@ -450,8 +441,22 @@ func (h *leanHarness) concreteRemote(key, sym string) (string, bool) {
 		return leanWebHTML1, true
 	case "web_html_2":
 		return leanWebHTML2, true
+	case "web_1":
+		return leanWebMD1, true
+	case "web_2":
+		return leanWebMD2, true
 	case "bt_html_secret":
 		return leanBacktickSec, true
+	case "bt_secret_md":
+		return leanBacktickMD, true
+	case "v1|comment_norm":
+		return md("v1|comment")
+	case "v1|html_comment":
+		b, ok := md("v1|comment")
+		return leanRender(b), ok
+	case "v1|html_comment_raw":
+		b, ok := md("v1|comment")
+		return leanRawHTML(b), ok
 	case "link_secret|norm_url":
 		return md("link_secret_url")
 	case "link_secret|html_url":
@@ -491,24 +496,50 @@ func abstractLeanBody(text string) string {
 		return "web_html_1"
 	case text == leanWebHTML2:
 		return "web_html_2"
-	case text == leanBacktickSec:
+	case text == leanWebMD1:
+		return "web_1"
+	case text == leanWebMD2:
+		return "web_2"
+	case text == leanBacktickSec || text == "<p>`<img src=\"secret.csv\" alt=\"\">`</p>\n":
 		return "bt_html_secret"
+	case text == leanBacktickMD:
+		return "bt_secret_md"
+	case strings.HasPrefix(text, "<!-- keep -->\n"):
+		rest := strings.TrimPrefix(text, "<!-- keep -->\n")
+		if strings.HasPrefix(rest, "<p>v1 <img") {
+			return "v1|html_comment" + raw
+		}
+		if strings.HasPrefix(rest, "v1 ") {
+			if download {
+				return "v1|comment_norm"
+			}
+			return "v1|comment"
+		}
 	case strings.HasPrefix(text, "<p><a href="):
 		if strings.Contains(text, `href="secret.csv"`) {
 			return "link_secret|html" + raw
 		}
+		if strings.Contains(text, `src="fig.png"`) {
+			return "link_secret|html_sec_url"
+		}
 		return "link_secret|html" + raw + "_url"
-	case strings.HasPrefix(text, "[s]("):
-		if !strings.HasPrefix(text, "[s](secret.csv)") {
-			return "link_secret|norm_url"
+	case strings.HasPrefix(text, "[s](") || strings.HasPrefix(text, `\[s\](`) || strings.HasPrefix(text, "<p>[s](") || strings.HasPrefix(text, "<p>&#91;s]("):
+		if strings.Contains(text, "(secret.csv)") {
+			if download {
+				return "link_secret|norm"
+			}
+			return "link_secret"
 		}
-		if download {
-			return "link_secret|norm"
+		if strings.Contains(text, "(fig.png)") {
+			return "link_secret|sec_url"
 		}
-		return "link_secret"
+		return "link_secret|norm_url"
 	}
 	for _, v := range []string{"v1", "v2", "v3"} {
-		if strings.HasPrefix(text, "<p>"+v+" ") {
+		if strings.HasPrefix(text, "<p>"+v+" ![a]") || strings.HasPrefix(text, "<p>"+v+" !&#91;a]") {
+			return v + "|norm"
+		}
+		if strings.HasPrefix(text, "<p>"+v+" <img") {
 			return v + "|html" + raw
 		}
 		if strings.HasPrefix(text, v+" ") {
@@ -559,7 +590,6 @@ func (h *leanHarness) observe() leanState {
 	meta, body := h.readDoc()
 	var st leanState
 	st.Doc = leanDoc{Body: abstractLeanBody(body), Format: formatOf(meta), HasID: meta.Has("id"), Listed: listedOf(meta), MetaRev: catRev(meta.Values["category"]), Order: meta.Order}
-	st.User = userFromID(h.api.me["userid"])
 	entries, err := state.ListEntries()
 	if err != nil {
 		h.tb.Fatalf("list state: %v", err)
@@ -586,9 +616,19 @@ func (h *leanHarness) observe() leanState {
 			}
 			sv.PendingCreate = saved["pending_create"] == true
 			sv.BodySent = saved["body_sent"] == true
+			if pb, ok := saved["pending_body"]; ok {
+				a := abstractLeanBody(fmt.Sprint(valueOr(pb, "")))
+				sv.PendingBody = &a
+			}
+			if pbct, ok := saved["pending_body_ct"]; ok {
+				sv.PendingBodyCT, _ = strconv.Atoi(fmt.Sprint(pbct))
+			}
 			if pr, ok := saved["pending_remote"]; ok {
 				a := abstractLeanBody(fmt.Sprint(valueOr(pr, "")))
 				sv.PendingRemote = &a
+			}
+			if prct, ok := saved["pending_remote_ct"]; ok {
+				sv.PendingRemoteCT, _ = strconv.Atoi(fmt.Sprint(prct))
 			}
 			if paths, ok := saved["remote_paths"].([]any); ok {
 				for _, p := range paths {
@@ -596,9 +636,6 @@ func (h *leanHarness) observe() leanState {
 						sv.RememberedSecret = true
 					}
 				}
-			}
-			if pp, ok := sync.PendingPublish(saved); ok {
-				sv.PendingPublish = &leanPendingPublish{TargetCT: pp.TargetCT, User: userFromID(pp.User), PreBody: abstractLeanBody(pp.PreBody), PreCT: pp.PreCT}
 			}
 			sv.DocLinks = docLinksKey(saved["doc_links"])
 			if urls, ok := saved["attachment_urls"].([]any); ok {
@@ -609,14 +646,12 @@ func (h *leanHarness) observe() leanState {
 			}
 		}
 	}
-	st.Remote.Owner = "owner"
 	if ent := h.entity(); ent != nil {
 		st.Remote = leanRemote{
 			Present: true,
 			Body:    abstractLeanBody(fmt.Sprint(valueOr(ent["body"], ""))),
 			Locked:  fmt.Sprint(ent["locked"]) == "1",
 			IsHTML:  sync.IsHTML(ent),
-			Owner:   userFromID(ent["userid"]),
 			MetaRev: catRev(ent["category_title"]),
 		}
 		for _, u := range h.api.uploads[h.curKey()] {
@@ -635,7 +670,6 @@ func (h *leanHarness) observe() leanState {
 			st.SecretUploaded = true
 		}
 	}
-	st.CreateHTML = h.api.createContentType == 1
 	return st
 }
 
@@ -644,19 +678,6 @@ func valueOr(v any, def any) any {
 		return def
 	}
 	return v
-}
-
-func (h *leanHarness) confirmHash(sym string) string {
-	if ent := h.entity(); ent != nil {
-		cur := fmt.Sprint(valueOr(ent["body"], ""))
-		if abstractLeanBody(cur) == sym {
-			return sync.ShortHash(sync.BodySHA256(cur))
-		}
-	}
-	if c, ok := h.concreteRemote(h.curKey(), sym); ok {
-		return sync.ShortHash(sync.BodySHA256(c))
-	}
-	return sync.ShortHash(sync.BodySHA256("unmodeled:" + sym))
 }
 
 func (h *leanHarness) editDoc(f func(meta *frontmatter.Meta, body *string)) {
@@ -675,7 +696,7 @@ func (h *leanHarness) requireBody(before, op string) {
 func (h *leanHarness) exec(ev leanEvent) (string, []string) {
 	h.tb.Helper()
 	ent := h.entity()
-	callStart, attemptStart, patchStart := len(h.api.calls), len(h.api.attempted), len(h.api.patches)
+	callStart, createStart, attemptStart, patchStart := len(h.api.calls), len(h.api.createdCTs), len(h.api.attempted), len(h.api.patches)
 	outcome := "ok"
 	switch ev.Kind {
 	case "localEdit":
@@ -709,9 +730,6 @@ func (h *leanHarness) exec(ev leanEvent) (string, []string) {
 		h.newHome()
 		_ = os.Remove(sync.SidecarPath(h.docPath))
 		_ = os.Remove(sync.BaseSidecarPath(h.docPath))
-		h.api.me["userid"] = userIDFor(ev.User)
-	case "switchUser":
-		h.api.me["userid"] = userIDFor(ev.User)
 	case "webEdit":
 		if ent == nil || fmt.Sprint(ent["locked"]) == "1" {
 			return "skipped", []string{}
@@ -731,20 +749,15 @@ func (h *leanHarness) exec(ev leanEvent) (string, []string) {
 		}
 		ent["category"] = rev + 1
 		ent["category_title"] = fmt.Sprintf("Cat%d", rev+1)
-	case "webSetLock", "webSetHtml", "webSetOwner":
+	case "webSetLock", "webSetHtml":
 		if ent == nil {
 			return "skipped", []string{}
 		}
-		switch ev.Kind {
-		case "webSetLock":
+		if ev.Kind == "webSetLock" {
 			ent["locked"] = boolInt(ev.Flag, 1, 0)
-		case "webSetHtml":
+		} else {
 			ent["content_type"] = boolInt(ev.Flag, 1, 2)
-		default:
-			ent["userid"] = userIDFor(ev.User)
 		}
-	case "setCreateHtml":
-		h.api.createContentType = boolInt(ev.Flag, 1, 0)
 	case "stripId", "restoreId":
 		meta, body := h.readDoc()
 		if ev.Kind == "stripId" && meta.Has("id") {
@@ -760,18 +773,11 @@ func (h *leanHarness) exec(ev leanEvent) (string, []string) {
 		outcome = h.push(ev)
 		h.requireBody(before, "push")
 	case "pull":
-		cur := h.observe()
-		_, before := h.readDoc()
 		var out, errBuf bytes.Buffer
 		summary, err := sync.Pull(context.Background(), h.docPath, h.api, testConfig(), "", &out, &errBuf)
-		if cur.Saved.ContentType == 1 || (cur.Remote.Present && cur.Remote.IsHTML && cur.Remote.Body != "") {
-			h.requireBody(before, "pull of an HTML entity")
-		}
 		switch {
 		case err != nil:
 			outcome = classifyLeanError(err)
-		case strings.Contains(out.String(), "html; body untouched"):
-			outcome = "pulledMeta"
 		case summary == sync.UpToDate:
 			outcome = "upToDate"
 		default:
@@ -787,7 +793,7 @@ func (h *leanHarness) exec(ev leanEvent) (string, []string) {
 	default:
 		h.tb.Fatalf("unknown event %q", ev.Kind)
 	}
-	return outcome, h.effectsSince(callStart, attemptStart, patchStart)
+	return outcome, h.effectsSince(callStart, createStart, attemptStart, patchStart)
 }
 
 func boolInt(b bool, t, f int) int {
@@ -798,10 +804,7 @@ func boolInt(b bool, t, f int) int {
 }
 
 func (h *leanHarness) push(ev leanEvent) string {
-	opts := sync.PushOptions{Force: ev.Force, WorkDir: h.dir}
-	if ev.Confirm != nil {
-		opts.ConfirmRemote = h.confirmHash(*ev.Confirm)
-	}
+	opts := sync.PushOptions{Force: ev.Force, AssumeYes: ev.AssumeYes, WorkDir: h.dir}
 	switch ev.Fault.Kind {
 	case "uploadFails":
 		h.api.failUploadOnce = true
@@ -816,10 +819,14 @@ func (h *leanHarness) push(ev leanEvent) string {
 			return doc
 		}
 	case "concurrentEdit":
+		targetGet := 2
+		if m, _ := h.readDoc(); !m.Has("id") {
+			targetGet = 1
+		}
 		gets := 0
 		h.api.onGet = func(entity string, eid int) {
 			gets++
-			if gets != 2 {
+			if gets != targetGet {
 				return
 			}
 			key := fmt.Sprintf("%s/%d", entity, eid)
@@ -834,7 +841,6 @@ func (h *leanHarness) push(ev leanEvent) string {
 			doc["body"] = body
 			doc["content_type"] = boolInt(ev.Fault.IsHTML, 1, 2)
 			doc["locked"] = boolInt(ev.Fault.Locked, 1, 0)
-			doc["userid"] = userIDFor(ev.Fault.Owner)
 			h.api.entities[key] = doc
 		}
 	}
@@ -852,15 +858,16 @@ func (h *leanHarness) push(ev leanEvent) string {
 	return "pushed"
 }
 
-func (h *leanHarness) effectsSince(callStart, attemptStart, patchStart int) []string {
+func (h *leanHarness) effectsSince(callStart, createStart, attemptStart, patchStart int) []string {
 	effects := []string{}
-	ai, pi := attemptStart, patchStart
+	ci, ai, pi := createStart, attemptStart, patchStart
 	for _, c := range h.api.calls[callStart:] {
 		switch {
 		case strings.HasPrefix(c, "get:"):
 			effects = append(effects, "getEntity")
 		case c == "create":
-			effects = append(effects, "createEntity")
+			effects = append(effects, fmt.Sprintf("createEntity:%d", h.api.createdCTs[ci]))
+			ci++
 		case c == "upload":
 			if h.api.attempted[ai] == "secret.csv" {
 				effects = append(effects, "uploadSecret")
@@ -878,10 +885,6 @@ func (h *leanHarness) effectsSince(callStart, attemptStart, patchStart int) []st
 }
 
 func classifyLeanError(err error) string {
-	var htmlErr sync.HtmlEntityError
-	if errors.As(err, &htmlErr) {
-		return "refusedHtml"
-	}
 	msg := err.Error()
 	for _, c := range []struct{ needle, outcome string }{
 		{"upload failed", "interrupted"},
@@ -889,21 +892,17 @@ func classifyLeanError(err error) string {
 		{"verify failed", "interrupted"},
 		{"refusing to push an empty body", "refusedEmptyBody"},
 		{"already tracked", "refusedTrackedPath"},
-		{"--confirm-remote does not match", "refusedConfirmMismatch"},
 		{"is locked", "refusedLocked"},
-		{"an earlier publish", "refusedPendingPublish"},
-		{"now in markdown mode", "refusedModeMismatch"},
+		{"mode mismatch", "refusedModeMismatch"},
 		{"remote mode changed", "refusedModeMismatch"},
+		{"format switch requires confirmation", "refusedConfirmSwitch"},
 		{"base unavailable; remote written", "noBaseConflict"},
 		{"base unavailable", "refusedNoBase"},
 		{"refusing to overwrite existing file at sidecar path", "refusedSidecar"},
-		{"remote HTML changed", "conflictHtml"},
-		{"remote changed before body update", "conflictHtml"},
-		{"remote changed since last sync", "conflictHtml"},
 		{"remote changed", "conflict"},
 		{"local changes conflict", "conflict"},
+		{"remote edit touches local-only comments or markup", "conflict"},
 		{"id is required", "refusedNoId"},
-		{"merge is not used for HTML", "refusedHtmlMerge"},
 		{"no conflict to merge", "refusedNoConflict"},
 	} {
 		if strings.Contains(msg, c.needle) {
@@ -1008,7 +1007,7 @@ func (o *leanOracle) run(tb leanTB, st json.RawMessage, events []any) json.RawMe
 	return line
 }
 
-var leanCoreOutcomes = []string{"pushed", "conflict", "conflictHtml", "refusedLocked", "refusedHtml", "refusedTrackedPath", "refusedPendingPublish", "refusedModeMismatch", "interrupted", "pulled", "pulledMeta", "noBaseConflict", "resolved"}
+var leanCoreOutcomes = []string{"pushed", "conflict", "refusedLocked", "refusedTrackedPath", "refusedModeMismatch", "refusedConfirmSwitch", "interrupted", "pulled", "noBaseConflict", "resolved"}
 
 func TestLeanTracesReplayAgainstGoSync(t *testing.T) {
 	dir := filepath.Join("..", "..", "testdata", "lean")
@@ -1065,7 +1064,7 @@ func TestLeanTracesReplayAgainstGoSync(t *testing.T) {
 			}
 		})
 	}
-	for _, k := range append(leanCoreOutcomes, "refusedSidecar", "refusedConfirmMismatch", "refusedNoBase", "refusedEmptyBody", "refusedNoConflict", "upToDate") {
+	for _, k := range append(leanCoreOutcomes, "refusedSidecar", "refusedNoBase", "refusedEmptyBody", "refusedNoConflict", "upToDate") {
 		if !hits[k] {
 			t.Errorf("no scenario in testdata/lean reaches outcome %q", k)
 		}
@@ -1073,10 +1072,10 @@ func TestLeanTracesReplayAgainstGoSync(t *testing.T) {
 }
 
 var (
-	leanLocalBodies   = []string{"", "v1", "v2", "v2", "v3", "v3", "link_secret", "link_secret"}
-	leanRemoteBodies  = []string{"", "v1|norm", "v2|norm", "v3|norm", "link_secret|norm", "v1|html", "v2|html", "web_html_1", "web_html_2", "link_secret|html", "bt_html_secret"}
-	leanFigFreeBodies = []string{"", "web_html_1", "web_html_2", "bt_html_secret"}
-	leanUsers         = []string{"owner", "collab"}
+	leanLocalBodies  = []string{"", "v1", "v1|comment", "v2", "v2", "v3", "v3", "link_secret", "link_secret", "web_1"}
+	leanRemoteHTMLs  = []string{"", "v1|html", "v1|html_raw", "v2|html", "v3|html", "web_html_1", "web_html_2", "link_secret|html", "bt_html_secret"}
+	leanRemoteMDs    = []string{"", "v1|norm", "v2|norm", "v3|norm", "link_secret|norm"}
+	leanRemoteBodies = append(append([]string{}, leanRemoteHTMLs...), leanRemoteMDs...)
 )
 
 func drawLeanEvent(t *rapid.T, cur leanState) leanEvent {
@@ -1094,46 +1093,38 @@ func drawLeanEvent(t *rapid.T, cur leanState) leanEvent {
 		}
 		return leanEvent{Kind: "stripLegacyContentType"}
 	case 3:
-		switch rapid.IntRange(0, 4).Draw(t, "idOrMachine") {
+		switch rapid.IntRange(0, 2).Draw(t, "idOrMachine") {
 		case 0:
-			return leanEvent{Kind: "switchMachine", User: rapid.SampledFrom(leanUsers).Draw(t, "user")}
+			return leanEvent{Kind: "switchMachine"}
 		case 1:
-			return leanEvent{Kind: "switchUser", User: rapid.SampledFrom(leanUsers).Draw(t, "user")}
-		case 2:
 			return leanEvent{Kind: "stripId"}
 		default:
 			return leanEvent{Kind: "restoreId"}
 		}
 	case 4, 5:
-		return leanEvent{Kind: "webEdit", Body: rapid.SampledFrom(leanRemoteBodies).Draw(t, "webBody")}
-	case 6:
-		switch rapid.IntRange(0, 2).Draw(t, "webMeta") {
-		case 0:
-			return leanEvent{Kind: "webEditMeta"}
-		case 1:
-			return leanEvent{Kind: "webSetLock", Flag: !cur.Remote.Locked}
-		default:
-			return leanEvent{Kind: "webSetOwner", User: rapid.SampledFrom(leanUsers).Draw(t, "owner")}
+		pool := leanRemoteMDs
+		if cur.Remote.IsHTML {
+			pool = leanRemoteHTMLs
 		}
+		return leanEvent{Kind: "webEdit", Body: rapid.SampledFrom(pool).Draw(t, "webBody")}
+	case 6:
+		if rapid.Bool().Draw(t, "webMeta") {
+			return leanEvent{Kind: "webEditMeta"}
+		}
+		return leanEvent{Kind: "webSetLock", Flag: !cur.Remote.Locked}
 	case 7, 8:
 		return leanEvent{Kind: "pull"}
 	case 9:
-		switch rapid.IntRange(0, 2).Draw(t, "mergeOrMode") {
-		case 0:
+		if rapid.Bool().Draw(t, "mergeOrMode") {
 			return leanEvent{Kind: "mergeResolved"}
-		case 1:
-			return leanEvent{Kind: "setCreateHtml", Flag: !cur.CreateHTML}
 		}
 		return leanEvent{Kind: "webSetHtml", Flag: !cur.Remote.IsHTML}
 	default:
-		ev := leanEvent{Kind: "push", Force: rapid.IntRange(0, 3).Draw(t, "force") == 0, Fault: leanFault{Kind: "none"}}
-		switch rapid.IntRange(0, 3).Draw(t, "confirm") {
-		case 0:
-			body := cur.Remote.Body
-			ev.Confirm = &body
-		case 1:
-			body := rapid.SampledFrom(leanRemoteBodies).Draw(t, "confirmBody")
-			ev.Confirm = &body
+		ev := leanEvent{
+			Kind:      "push",
+			Force:     rapid.IntRange(0, 3).Draw(t, "force") == 0,
+			AssumeYes: rapid.Bool().Draw(t, "assumeYes"),
+			Fault:     leanFault{Kind: "none"},
 		}
 		switch rapid.IntRange(0, 11).Draw(t, "fault") {
 		case 0:
@@ -1145,22 +1136,19 @@ func drawLeanEvent(t *rapid.T, cur leanState) leanEvent {
 		case 3:
 			ev.Fault.Kind = "lockAfterPatch"
 		case 4, 5:
-			bodies := leanRemoteBodies
-			if !cur.Doc.HasID {
-				bodies = leanFigFreeBodies
+			isHTML := cur.Remote.IsHTML
+			if rapid.IntRange(0, 4).Draw(t, "raceFlip") == 0 {
+				isHTML = !isHTML
 			}
-			ev.Fault = leanFault{Kind: "concurrentEdit", Body: rapid.SampledFrom(bodies).Draw(t, "raceBody"), IsHTML: cur.Remote.IsHTML, Locked: false, Owner: cur.Remote.Owner}
-			switch rapid.IntRange(0, 5).Draw(t, "raceExtra") {
-			case 0:
-				ev.Fault.IsHTML = !ev.Fault.IsHTML
-			case 1:
-				ev.Fault.Locked = true
-			case 2:
-				ev.Fault.Owner = rapid.SampledFrom(leanUsers).Draw(t, "raceOwner")
-			case 3:
-				if cur.Doc.HasID {
-					ev.Fault.Body = cur.Remote.Body
-				}
+			pool := leanRemoteMDs
+			if isHTML {
+				pool = leanRemoteHTMLs
+			}
+			ev.Fault = leanFault{
+				Kind:   "concurrentEdit",
+				Body:   rapid.SampledFrom(pool).Draw(t, "raceBody"),
+				IsHTML: isHTML,
+				Locked: rapid.IntRange(0, 4).Draw(t, "raceLock") == 0,
 			}
 		}
 		return ev

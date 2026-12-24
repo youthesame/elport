@@ -14,9 +14,34 @@ import (
 	"github.com/yuin/goldmark/renderer"
 	gmhtml "github.com/yuin/goldmark/renderer/html"
 	"github.com/yuin/goldmark/util"
+	xnethtml "golang.org/x/net/html"
 
 	"github.com/youthesame/elport/internal/transclude"
 )
+
+var codeLanguageAliases = map[string]string{
+	"sh":     "bash",
+	"zsh":    "bash",
+	"shell":  "bash",
+	"yml":    "yaml",
+	"py":     "python",
+	"js":     "javascript",
+	"ts":     "javascript",
+	"rb":     "ruby",
+	"rs":     "rust",
+	"tex":    "latex",
+	"c++":    "cpp",
+	"cxx":    "cpp",
+	"golang": "go",
+}
+
+func mapCodeLanguage(raw []byte) []byte {
+	s := string(raw)
+	if mapped, ok := codeLanguageAliases[strings.ToLower(s)]; ok {
+		return []byte(mapped)
+	}
+	return raw
+}
 
 type elabHTMLRenderer struct{}
 
@@ -40,7 +65,7 @@ func (r *elabHTMLRenderer) renderFencedCodeBlock(w util.BufWriter, source []byte
 		_, _ = w.WriteString("<pre")
 		if language := n.Language(source); len(language) > 0 {
 			_, _ = w.WriteString(` class="language-`)
-			gmhtml.DefaultWriter.Write(w, language)
+			gmhtml.DefaultWriter.Write(w, mapCodeLanguage(language))
 			_ = w.WriteByte('"')
 		}
 		_, _ = w.WriteString("><code>")
@@ -84,6 +109,91 @@ func uniquePlaceholderPrefix(src string) string {
 	return prefix
 }
 
+func matchHTMLCharRef(s string) int {
+	if len(s) < 3 || s[0] != '&' {
+		return 0
+	}
+	i := 1
+	if s[i] == '#' {
+		i++
+		if i >= len(s) {
+			return 0
+		}
+		if s[i] == 'x' || s[i] == 'X' {
+			i++
+			dStart := i
+			for i < len(s) && i-dStart < 8 && ((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f') || (s[i] >= 'A' && s[i] <= 'F')) {
+				i++
+			}
+			if i == dStart || i >= len(s) || s[i] != ';' {
+				return 0
+			}
+			cand := s[:i+1]
+			if html.UnescapeString(cand) != cand {
+				return i + 1
+			}
+			return 0
+		}
+		dStart := i
+		for i < len(s) && i-dStart < 8 && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == dStart || i >= len(s) || s[i] != ';' {
+			return 0
+		}
+		cand := s[:i+1]
+		if html.UnescapeString(cand) != cand {
+			return i + 1
+		}
+		return 0
+	}
+	nStart := i
+	for i < len(s) && i-nStart < 32 && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= '0' && s[i] <= '9')) {
+		i++
+	}
+	if i == nStart || i >= len(s) || s[i] != ';' {
+		return 0
+	}
+	cand := s[:i+1]
+	if html.UnescapeString(cand) != cand {
+		return i + 1
+	}
+	return 0
+}
+
+func escapeMathHTML(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '<':
+			b.WriteString("&lt;")
+			i++
+		case '>':
+			b.WriteString("&gt;")
+			i++
+		case '"':
+			b.WriteString("&#34;")
+			i++
+		case '\'':
+			b.WriteString("&#39;")
+			i++
+		case '&':
+			if n := matchHTMLCharRef(s[i:]); n > 0 {
+				b.WriteString(s[i : i+n])
+				i += n
+			} else {
+				b.WriteString("&amp;")
+				i++
+			}
+		default:
+			b.WriteByte(s[i])
+			i++
+		}
+	}
+	return b.String()
+}
+
 func protectMath(md string) (string, map[string]string) {
 	spans, escapedDollars := transclude.ScanMath(md)
 	if len(spans) == 0 && len(escapedDollars) == 0 {
@@ -94,7 +204,7 @@ func protectMath(md string) (string, map[string]string) {
 		items = append(items, replacementItem{
 			start: sp.Start,
 			end:   sp.End,
-			value: html.EscapeString(md[sp.Start:sp.End]),
+			value: escapeMathHTML(md[sp.Start:sp.End]),
 		})
 	}
 	for _, pos := range escapedDollars {
@@ -126,13 +236,67 @@ func protectMath(md string) (string, map[string]string) {
 	return b.String(), tokens
 }
 
+func rewriteItalicTags(src string) string {
+	if !strings.ContainsAny(src, "iI") || !strings.ContainsRune(src, '<') {
+		return src
+	}
+	z := xnethtml.NewTokenizer(strings.NewReader(src))
+	var b strings.Builder
+	b.Grow(len(src))
+	rawDepth := 0
+	for {
+		tt := z.Next()
+		if tt == xnethtml.ErrorToken {
+			break
+		}
+		raw := string(z.Raw())
+		switch tt {
+		case xnethtml.StartTagToken:
+			nameBytes, _ := z.TagName()
+			tag := strings.ToLower(string(nameBytes))
+			if preformattedTags[tag] {
+				rawDepth++
+				b.WriteString(raw)
+			} else if tag == "i" && rawDepth == 0 {
+				b.WriteString("<em")
+				b.WriteString(raw[2:])
+			} else {
+				b.WriteString(raw)
+			}
+		case xnethtml.SelfClosingTagToken:
+			nameBytes, _ := z.TagName()
+			tag := strings.ToLower(string(nameBytes))
+			if tag == "i" && rawDepth == 0 {
+				b.WriteString("<em")
+				b.WriteString(raw[2:])
+			} else {
+				b.WriteString(raw)
+			}
+		case xnethtml.EndTagToken:
+			nameBytes, _ := z.TagName()
+			tag := strings.ToLower(string(nameBytes))
+			if preformattedTags[tag] && rawDepth > 0 {
+				rawDepth--
+				b.WriteString(raw)
+			} else if tag == "i" && rawDepth == 0 {
+				b.WriteString("</em>")
+			} else {
+				b.WriteString(raw)
+			}
+		default:
+			b.WriteString(raw)
+		}
+	}
+	return b.String()
+}
+
 func MarkdownToHTML(md string) (string, error) {
 	protected, tokens := protectMath(md)
 	var buf bytes.Buffer
 	if err := markdownEngine.Convert([]byte(protected), &buf); err != nil {
 		return "", err
 	}
-	out := buf.String()
+	out := rewriteItalicTags(buf.String())
 	if len(tokens) > 0 {
 		pairs := make([]string, 0, len(tokens)*2)
 		for tok, val := range tokens {

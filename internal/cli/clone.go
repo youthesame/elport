@@ -81,7 +81,11 @@ func runNew(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env
 	meta.Set("title", cmd.Title)
 	meta.Set("entity", cmd.Entity)
 	meta.Set("profile", resolvedProfile)
-	if cmd.Format == "html" {
+	targetCT := 1
+	if cmd.Format == "markdown" {
+		targetCT = 2
+		meta.Set("format", "markdown")
+	} else if cmd.Format == "html" {
 		meta.Set("format", "html")
 	}
 	if err := sync.WriteNewDocNoClobber(outPath, frontmatter.Render(meta, "")); err != nil {
@@ -90,7 +94,7 @@ func runNew(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env
 		}
 		return err
 	}
-	created, err := c.Create(ctx, cmd.Entity, cmd.Title)
+	created, err := c.Create(ctx, cmd.Entity, cmd.Title, targetCT)
 	if err != nil {
 		return err
 	}
@@ -107,7 +111,7 @@ func runNew(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env
 	if err := sync.AtomicWriteDoc(outPath, frontmatter.Render(meta, "")); err != nil {
 		return err
 	}
-	if err := sync.MarkCreated(c.Root(), cmd.Entity, eid, false, outPath); err != nil {
+	if err := sync.MarkCreated(c.Root(), cmd.Entity, eid, false, outPath, targetCT); err != nil {
 		return err
 	}
 	remoteDoc, err := c.Get(ctx, cmd.Entity, eid)
@@ -115,8 +119,9 @@ func runNew(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env
 		return err
 	}
 	if err := sync.SaveState(c.Root(), cmd.Entity, eid, outPath, map[string]any{
-		"remote_base": strVal(remoteDoc, "body"),
-		"local_base":  "",
+		"remote_base":  strVal(remoteDoc, "body"),
+		"local_base":   "",
+		"content_type": targetCT,
 	}); err != nil {
 		return err
 	}
@@ -170,9 +175,6 @@ func cloneTo(
 	}
 	if _, err := os.Stat(basePath); err == nil {
 		saved, _ := state.Load(c.Root(), entity, strconv.Itoa(eid))
-		if _, hasPP := sync.PendingPublish(saved); sync.IsRegisteredHTML(saved) || hasPP {
-			return "", fmt.Errorf("%s/%d is published in html format from %s; edit that document and run 'elport diff' or 'elport push' there", entity, eid, whereSaved(saved))
-		}
 		return "", fmt.Errorf("%s/%d already has a working copy at %s; pull there instead (to start over, delete its base: %s)", entity, eid, whereSaved(saved), basePath)
 	}
 	meta := frontmatter.NewMeta()
@@ -319,16 +321,6 @@ func runCloneAll(ctx context.Context, cmd *Command, stdout, stderr io.Writer, en
 				}
 				res, err := cloneTo(ctx, eidStr, entity, docPath, profileName, c, data, profileName, &capOut, &capErr, env)
 				if err != nil {
-					var htmlErr sync.HtmlEntityError
-					if errors.As(err, &htmlErr) {
-						if _, serr := sync.Snapshot(ctx, c, entity, eid, directory, c.Root(), &capErr); serr != nil {
-							if _, berr := os.Stat(basePath); errors.Is(berr, os.ErrNotExist) {
-								_ = os.RemoveAll(directory)
-							}
-							return "", serr
-						}
-						return "snapshot (HTML entity, read-only; if published via elport, edit its local document)", nil
-					}
 					if _, berr := os.Stat(basePath); errors.Is(berr, os.ErrNotExist) {
 						_ = os.RemoveAll(directory)
 					}

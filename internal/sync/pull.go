@@ -14,6 +14,7 @@ import (
 
 	"github.com/youthesame/elport/internal/config"
 	"github.com/youthesame/elport/internal/frontmatter"
+	"github.com/youthesame/elport/internal/plan"
 	"github.com/youthesame/elport/internal/state"
 	"github.com/youthesame/elport/internal/transclude"
 )
@@ -66,60 +67,22 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 	if err != nil {
 		return "", err
 	}
-	if _, hasPP := PendingPublish(saved); hasPP {
-		return "", fmt.Errorf("an earlier publish on %s/%d is unresolved; run 'elport push' to recover before pulling", doc.Entity, doc.ID)
-	}
-	if IsRegisteredHTML(saved) {
-		if !IsHTML(remoteDoc) {
-			return "", fmt.Errorf("%s/%d is published in html format, but the server is now in markdown mode; inspect with 'elport diff' before syncing", doc.Entity, doc.ID)
-		}
-		remoteBody := RemoteBody(strField(remoteDoc, "body"))
-		remoteBodyChanged := remoteBody != RemoteBody(strField(saved, "remote_base"))
-		baseMeta := savedMap(saved, "meta_base")
-		merged, newBase := mergeMeta(doc.Meta, baseMeta, remoteDoc)
-		metaChanged := !metaEqual(merged, doc.Meta)
-		baseChanged := !mapEqual(newBase, baseMeta)
-		if metaChanged {
-			if err := verifyDocUnchanged(docPath, initialRaw); err != nil {
-				return "", err
-			}
-			if err := AtomicWriteDoc(docPath, frontmatter.Render(merged, doc.rawBody)); err != nil {
-				return "", err
-			}
-		}
-		if metaChanged || baseChanged {
-			updated := make(map[string]any, len(saved)+1)
-			for k, v := range saved {
-				updated[k] = v
-			}
-			updated["meta_base"] = newBase
-			if err := SaveState(baseURL, doc.Entity, doc.ID, "", updated); err != nil {
-				return "", err
-			}
-		}
-		if metaChanged {
-			_, _ = fmt.Fprintf(stdout, "pulled metadata for %s/%d (html; body untouched)\n", doc.Entity, doc.ID)
-			_, _ = fmt.Fprintf(stdout, "  metadata updated in %s\n", filepath.Base(docPath))
-		} else {
-			_, _ = fmt.Fprintf(stdout, "metadata up to date for %s/%d (html; body untouched)\n", doc.Entity, doc.ID)
-		}
-		if remoteBodyChanged && stderr != nil {
-			_, _ = fmt.Fprintf(stderr, "note: remote HTML body also changed; inspect with 'elport diff' (remote sha256: %s)\n", ShortHash(BodySHA256(string(remoteBody))))
-		}
-		if metaChanged {
-			return "pulled metadata (html)", nil
-		}
-		if remoteBodyChanged {
-			return "metadata up to date (remote html changed)", nil
-		}
-		return UpToDate, nil
-	}
-	if err := RefuseHTML(remoteDoc, doc.Entity, doc.ID); err != nil {
+	curCT := remoteContentType(remoteDoc)
+	targetCT, err := ResolveEffectiveContentType(DocFormat(doc.Meta), true, true, curCT, saved, doc.Entity, doc.ID)
+	if err != nil {
 		return "", err
 	}
+	if HasBase(saved) {
+		savedCT := savedBaseContentType(saved)
+		if savedCT != curCT {
+			return "", fmt.Errorf("%s/%d mode mismatch (local base is %s, remote is %s); inspect with 'elport diff' or run 'elport push' to apply 'format: %s'", doc.Entity, doc.ID, contentTypeName(savedCT), contentTypeName(curCT), DocFormat(doc.Meta))
+		}
+	}
+
 	hasBase := HasBase(saved)
 	remoteBody := RemoteBody(strField(remoteDoc, "body"))
-	upToDate := hasBase && remoteBody == RemoteBody(strField(saved, "remote_base"))
+	savedRemoteBase := RemoteBody(strField(saved, "remote_base"))
+	upToDate := hasBase && remoteMatchesBase(remoteBody, savedRemoteBase, curCT, savedBaseContentType(saved), baseURL)
 	baseMeta := savedMap(saved, "meta_base")
 	localDirty := hasBase && doc.Body != LocalBody(strField(saved, "local_base"))
 	uploads, err := remote.Uploads(ctx, remoteDoc)
@@ -160,25 +123,82 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		}
 	}
 
-	relinked := transclude.Relink(string(remoteBody), savedDocLinks(saved))
-	sourceStr, used := transclude.Reverse(relinked, ReversibleUploads(uploads), remote.BaseURL)
-	source := LocalBody(sourceStr)
+	docDir := filepath.Dir(docPath)
 
-	noBaseConflict := !hasBase && strings.TrimSpace(string(doc.Body)) != "" && doc.Body != source
+	if !hasBase && strings.TrimSpace(string(doc.Body)) != "" {
+		if adopted := tryAdoptNoBase(doc, targetCT, curCT, remoteDoc, saved, uploads, cfg, baseURL, ""); adopted != nil {
+			mergedMeta, newBase := mergeMeta(doc.Meta, baseMeta, remoteDoc)
+			if !metaEqual(mergedMeta, doc.Meta) {
+				if err := verifyDocUnchanged(docPath, initialRaw); err != nil {
+					return "", err
+				}
+				if err := AtomicWriteDoc(docPath, frontmatter.Render(mergedMeta, doc.rawBody)); err != nil {
+					return "", err
+				}
+			}
+			record := map[string]any{
+				"remote_base":   string(remoteBody),
+				"local_base":    string(doc.Body),
+				"outgoing_base": adopted.outgoingBase,
+				"meta_base":     newBase,
+				"content_type":  curCT,
+			}
+			if len(adopted.docLinks) > 0 {
+				record["doc_links"] = adopted.docLinks
+			}
+			if curCT == 1 && len(adopted.attachmentURLs) > 0 {
+				record["attachment_urls"] = adopted.attachmentURLs
+			}
+			remembered := rememberRemotePathsForSources(saved, baseURL, extractRemotePathsForBody(string(remoteBody), curCT, baseURL))
+			if len(remembered) > 0 {
+				record["remote_paths"] = remembered
+			}
+			if err := SaveState(baseURL, doc.Entity, doc.ID, docPath, record); err != nil {
+				return "", err
+			}
+			_, _ = fmt.Fprintf(stdout, "adopted %s/%d: up to date\n", doc.Entity, doc.ID)
+			return UpToDate, nil
+		}
+	}
+
 	if localDirty {
 		return "", raiseConflict(
 			ctx,
 			docPath,
 			remoteBody,
+			curCT,
 			saved,
 			uploads,
 			remote,
+			cfg,
 			fmt.Sprintf("local changes conflict; merge %s", filepath.Base(SidecarPath(docPath))),
 			stderr,
 		)
 	}
 
-	docDir := filepath.Dir(docPath)
+	lifted, err := liftRemoteForSync(remoteBody, curCT, saved, uploads, docDir, baseURL, hasBase && savedBaseContentType(saved) == curCT, cfg, metaAttachments(doc.Meta))
+	if err != nil {
+		return "", err
+	}
+	if lifted.lossyConflict {
+		return "", raiseConflict(
+			ctx,
+			docPath,
+			remoteBody,
+			curCT,
+			saved,
+			uploads,
+			remote,
+			cfg,
+			fmt.Sprintf("remote edit touches local-only comments or markup; merge %s", filepath.Base(SidecarPath(docPath))),
+			stderr,
+		)
+	}
+
+	source := LocalBody(lifted.source)
+	used := lifted.used
+
+	noBaseConflict := !hasBase && strings.TrimSpace(string(doc.Body)) != "" && doc.Body != source
 	if noBaseConflict {
 		sidecar := SidecarPath(docPath)
 		if err := rejectSidecarAttachmentCollisions(used, []string{sidecar}); err != nil {
@@ -191,14 +211,14 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		if err := rejectAttachmentConflictNameCollisions(used, suffixed); err != nil {
 			return "", err
 		}
-		if err := rejectExistingSidecars(docDir, []sidecarWrite{{name: filepath.Base(sidecar), content: string(source)}}); err != nil {
+		if err := rejectExistingSidecars(docDir, []sidecarWrite{{name: filepath.Base(sidecar), content: lifted.fullSource}}); err != nil {
 			return "", err
 		}
 		attConflicts, err := PlaceAttachments(ctx, docDir, remote, used, ".remote", stderr)
 		if err != nil {
 			return "", err
 		}
-		if err := AtomicWriteDoc(sidecar, string(source)); err != nil {
+		if err := AtomicWriteDoc(sidecar, lifted.fullSource); err != nil {
 			return "", err
 		}
 		msg := fmt.Sprintf("base unavailable; remote written to %s", filepath.Base(sidecar))
@@ -251,15 +271,32 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 	}
 
 	record := map[string]any{
-		"remote_base":  string(remoteBody),
-		"local_base":   string(source),
-		"meta_base":    newBase,
-		"content_type": 2,
+		"remote_base":   string(remoteBody),
+		"local_base":    string(source),
+		"outgoing_base": lifted.outgoing,
+		"meta_base":     newBase,
+		"content_type":  curCT,
 	}
 	for k, v := range carriedState(saved) {
 		record[k] = v
 	}
-	remembered := rememberRemotePaths(saved, strField(saved, "remote_base"), strField(saved, "pending_remote"))
+	if len(lifted.validDocLinks) > 0 {
+		record["doc_links"] = lifted.validDocLinks
+	} else {
+		delete(record, "doc_links")
+	}
+	if curCT == 1 {
+		if attURLs := attachmentURLsFromRemoteBody(string(remoteBody), uploads, baseURL); len(attURLs) > 0 {
+			record["attachment_urls"] = attURLs
+		}
+	}
+	remembered := rememberRemotePathsForSources(
+		saved,
+		baseURL,
+		lifted.remotePaths,
+		plan.RemoteSource{Body: strField(saved, "remote_base"), ContentType: savedBaseContentType(saved)},
+		plan.RemoteSource{Body: strField(saved, "pending_remote"), ContentType: pendingRemoteContentType(saved)},
+	)
 	if len(remembered) > 0 {
 		record["remote_paths"] = remembered
 	}

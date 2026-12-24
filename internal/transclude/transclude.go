@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -92,6 +93,16 @@ func BarePaths(text string) []string {
 }
 
 func BareHTMLPaths(htmlText string) []string {
+	var out []string
+	for _, p := range ExtractHTMLURLs(htmlText) {
+		if !strings.HasPrefix(p, "#") && !strings.Contains(p, "?") && !HasScheme(p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func ExtractHTMLURLs(htmlText string) []string {
 	z := xnethtml.NewTokenizer(strings.NewReader(htmlText))
 	var out []string
 	for {
@@ -111,7 +122,7 @@ func BareHTMLPaths(htmlText string) []string {
 				continue
 			}
 			p := trimSpaceBytes(string(v))
-			if p != "" && !strings.HasPrefix(p, "#") && !strings.Contains(p, "?") && !HasScheme(p) {
+			if p != "" {
 				out = append(out, p)
 			}
 		}
@@ -404,7 +415,7 @@ func filesEqual(a, b string) bool {
 	return bytes.Equal(ba, bb)
 }
 
-func planWithMask(text, m, docDir string, ignore []IgnoreLayer, warn io.Writer) ([]Reference, error) {
+func planWithMask(text, m, docDir string, ignore []IgnoreLayer, warn io.Writer, bestEffort bool) ([]Reference, error) {
 	dirCache := map[string][]string{}
 	root := newDocRoot(docDir)
 	for _, dest := range scanReferenceDefinitions(m) {
@@ -417,6 +428,9 @@ func planWithMask(text, m, docDir string, ignore []IgnoreLayer, warn io.Writer) 
 	for i := range refs {
 		docPath, docFrag, isDoc, err := linkedDocument(root, refs[i].Path)
 		if err != nil {
+			if bestEffort {
+				continue
+			}
 			return nil, err
 		}
 		if isDoc {
@@ -432,6 +446,9 @@ func planWithMask(text, m, docDir string, ignore []IgnoreLayer, warn io.Writer) 
 			nameKey := Fold(filepath.Base(p))
 			if prev, exists := names[nameKey]; exists && prev != p {
 				if !filesEqual(prev, p) {
+					if bestEffort {
+						continue
+					}
 					return nil, fmt.Errorf("basename collision: %s", filepath.Base(p))
 				}
 				p = prev
@@ -445,11 +462,16 @@ func planWithMask(text, m, docDir string, ignore []IgnoreLayer, warn io.Writer) 
 }
 
 func Plan(text, docDir string, ignore []IgnoreLayer, warn io.Writer) ([]Reference, error) {
-	return planWithMask(text, masked(text), docDir, ignore, warn)
+	return planWithMask(text, masked(text), docDir, ignore, warn, false)
 }
 
 func PlanHTML(text, docDir string, ignore []IgnoreLayer, warn io.Writer) ([]Reference, error) {
-	return planWithMask(text, maskedWithMath(text), docDir, ignore, warn)
+	return planWithMask(text, maskedWithMath(text), docDir, ignore, warn, false)
+}
+
+func PlanHTMLBestEffort(text, docDir string, ignore []IgnoreLayer) []Reference {
+	refs, _ := planWithMask(text, maskedWithMath(text), docDir, ignore, nil, true)
+	return refs
 }
 
 func ListedFiles(entries []string, docDir string, ignore []IgnoreLayer, referenced []string) ([]string, error) {
@@ -652,12 +674,12 @@ func hasUnsafeMarkdownNameChar(name string) bool {
 }
 
 func Reverse(text string, uploads []Upload, baseURL string) (string, []Upload) {
+	return ReverseAllowed(text, uploads, baseURL, nil)
+}
+
+func ReverseAllowed(text string, uploads []Upload, baseURL string, allowUpload func(Upload) bool) (string, []Upload) {
 	m := masked(text)
 	refs := extractWithMask(text, m)
-	bySpan := make(map[byteSpan]Reference, len(refs))
-	for _, ref := range refs {
-		bySpan[destinationSpan(text, ref)] = ref
-	}
 	byF := make(map[string]int, len(uploads))
 	for i, u := range uploads {
 		byF[u.LongName] = i
@@ -666,32 +688,54 @@ func Reverse(text string, uploads []Upload, baseURL string) (string, []Upload) {
 	pos := 0
 	var placed []Upload
 	placedIdx := map[int]bool{}
-	for _, sp := range findDownloadURLSpans(m, baseURL) {
-		rawURL := text[sp.start:sp.end]
-		u, err := url.Parse(html.UnescapeString(rawURL))
-		if err != nil {
+	for _, ref := range refs {
+		sp := destinationSpan(text, ref)
+		if sp.start < pos || sp.end <= sp.start {
 			continue
 		}
-		f := firstNonEmptyQueryParam(u.Query(), "f")
-		if f == "" {
+		rawURL := text[sp.start:sp.end]
+		if strings.Contains(rawURL, "#") {
+			continue
+		}
+		kind, f, frag, ok := CanonicalServerTarget(rawURL, baseURL)
+		if !ok || kind != "upload" || frag != "" {
 			continue
 		}
 		uIdx, ok := byF[f]
 		if !ok {
 			continue
 		}
-		dest, ok := bySpan[sp]
-		if !ok {
-			continue
-		}
 		upload := uploads[uIdx]
-		name := UploadName(upload)
-		if strings.Contains(name, "#") || strings.Contains(rawURL, "#") {
+		if allowUpload != nil && !allowUpload(upload) {
+			if strings.TrimSpace(baseURL) != "" {
+				full := DownloadURL(baseURL, upload)
+				if ref.Kind == "html" {
+					full = html.EscapeString(full)
+					prev := sp.start - 1
+					for prev >= 0 {
+						r, size := utf8.DecodeLastRuneInString(text[:prev+1])
+						if !pyIsSpace(r) {
+							break
+						}
+						prev -= size
+					}
+					if prev < 0 || (text[prev] != '"' && text[prev] != '\'') {
+						full = `"` + full + `"`
+					}
+				}
+				b.WriteString(text[pos:sp.start])
+				b.WriteString(full)
+				pos = sp.end
+			}
 			continue
 		}
-		if dest.Kind == "markdown" && hasUnsafeMarkdownNameChar(name) {
+		name := UploadName(upload)
+		if strings.Contains(name, "#") {
+			continue
+		}
+		if ref.Kind == "markdown" && hasUnsafeMarkdownNameChar(name) {
 			name = "<" + name + ">"
-		} else if dest.Kind == "html" {
+		} else if ref.Kind == "html" {
 			name = html.EscapeString(name)
 			prev := sp.start - 1
 			for prev >= 0 {
@@ -725,16 +769,15 @@ func UnmatchedDownloadURLs(text string, uploads []Upload, baseURL string) []stri
 	}
 	var names []string
 	seen := map[string]bool{}
-	for _, sp := range findDownloadURLSpans(m, baseURL) {
-		rawURL := text[sp.start:sp.end]
+	recordRaw := func(rawURL string) {
 		u, err := url.Parse(html.UnescapeString(rawURL))
 		if err != nil {
-			continue
+			return
 		}
 		q := u.Query()
 		f := firstNonEmptyQueryParam(q, "f")
 		if f == "" || known[f] {
-			continue
+			return
 		}
 		name := firstNonEmptyQueryParam(q, "name")
 		if name == "" {
@@ -749,13 +792,245 @@ func UnmatchedDownloadURLs(text string, uploads []Upload, baseURL string) []stri
 			names = append(names, name)
 		}
 	}
+	for _, ref := range extractWithMask(text, m) {
+		sp := destinationSpan(text, ref)
+		if sp.end <= sp.start {
+			continue
+		}
+		rawURL := text[sp.start:sp.end]
+		if kind, _, _, ok := CanonicalServerTarget(rawURL, baseURL); ok && kind == "upload" {
+			recordRaw(rawURL)
+		}
+	}
+	for _, sp := range findDownloadURLSpans(m, baseURL) {
+		recordRaw(text[sp.start:sp.end])
+	}
 	return names
 }
 
+func CanonicalOriginKey(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return strings.ToLower(u.Scheme) + "://" + host + ":" + port
+}
+
+func SameServerRelPath(u *url.URL, baseURL string) (string, bool) {
+	if u == nil {
+		return "", false
+	}
+	trimmedBase := strings.TrimSpace(baseURL)
+	if trimmedBase == "" {
+		if u.Scheme != "" || u.Host != "" || strings.HasPrefix(u.Path, "/") {
+			return "", false
+		}
+		cleaned := path.Clean("/" + u.Path)
+		if strings.HasPrefix(u.Path, "..") || strings.Contains(u.Path, "/..") {
+			return "", false
+		}
+		return strings.TrimPrefix(cleaned, "/"), true
+	}
+	bu, err := url.Parse(trimmedBase)
+	if err != nil || bu.Scheme == "" || bu.Host == "" {
+		return "", false
+	}
+	prefix := strings.TrimRight(bu.Path, "/") + "/"
+	baseDir := *bu
+	baseDir.Path = prefix
+	baseDir.RawPath = ""
+	baseDir.RawQuery = ""
+	baseDir.Fragment = ""
+	baseDir.RawFragment = ""
+	resolved := baseDir.ResolveReference(u)
+	if CanonicalOriginKey(resolved) != CanonicalOriginKey(bu) {
+		return "", false
+	}
+	if !strings.HasPrefix(resolved.Path, prefix) {
+		return "", false
+	}
+	return resolved.Path[len(prefix):], true
+}
+
+func isAllDigitsASCII(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func CanonicalServerTarget(rawURL, baseURL string) (string, string, string, bool) {
+	trimmed := trimPySpace(html.UnescapeString(rawURL))
+	if trimmed == "" {
+		return "", "", "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", "", "", false
+	}
+	relPath, ok := SameServerRelPath(u, baseURL)
+	if !ok {
+		return "", "", "", false
+	}
+	frag := ""
+	if ef := u.EscapedFragment(); ef != "" {
+		frag = "#" + ef
+	}
+	switch relPath {
+	case "app/download.php":
+		q, err := url.ParseQuery(u.RawQuery)
+		if err != nil {
+			return "", "", "", false
+		}
+		f := firstNonEmptyQueryParam(q, "f")
+		if f == "" {
+			return "", "", "", false
+		}
+		return "upload", f, frag, true
+	case "experiments.php", "database.php":
+		q, err := url.ParseQuery(u.RawQuery)
+		if err != nil {
+			return "", "", "", false
+		}
+		if firstNonEmptyQueryParam(q, "mode") != "view" {
+			return "", "", "", false
+		}
+		id := firstNonEmptyQueryParam(q, "id")
+		if !isAllDigitsASCII(id) || id == "0" {
+			return "", "", "", false
+		}
+		ent := "experiments"
+		if relPath == "database.php" {
+			ent = "items"
+		}
+		return "entity", ent + "/" + id, frag, true
+	default:
+		return "", "", "", false
+	}
+}
+
+func UnwrapWrittenDest(written, family string) string {
+	return unwrapWrittenDest(written, family)
+}
+
+func unwrapWrittenDest(written, family string) string {
+	s := trimPySpace(written)
+	if family == "html" {
+		if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+			s = s[1 : len(s)-1]
+		}
+		return html.UnescapeString(s)
+	}
+	if strings.HasPrefix(s, "<") && strings.HasSuffix(s, ">") {
+		return s[1 : len(s)-1]
+	}
+	return unescapeMarkdownDestination(s)
+}
+
+func FormatDestForRef(rawPath string, ref Reference, text string) string {
+	return formatDestForRef(rawPath, ref, text)
+}
+
+func formatDestForRef(rawPath string, ref Reference, text string) string {
+	switch ref.Kind {
+	case "html":
+		out := html.EscapeString(rawPath)
+		prev := ref.Start - 1
+		for prev >= 0 {
+			r, size := utf8.DecodeLastRuneInString(text[:prev+1])
+			if !pyIsSpace(r) {
+				break
+			}
+			prev -= size
+		}
+		if prev < 0 || (text[prev] != '"' && text[prev] != '\'') {
+			out = `"` + out + `"`
+		}
+		return out
+	case "angle":
+		return "<" + rawPath + ">"
+	default:
+		if hasUnsafeMarkdownNameChar(rawPath) {
+			return "<" + rawPath + ">"
+		}
+		return rawPath
+	}
+}
+
 func Relink(text string, docLinks map[string]map[string]string) string {
+	return RelinkTargets(text, docLinks, "", nil)
+}
+
+func RelinkTargets(text string, docLinks map[string]map[string]string, baseURL string, allow func(kind, target, rawLocalPath string) bool) string {
 	if len(docLinks) == 0 {
 		return text
 	}
+	exactTargets := map[string]map[string]string{}
+	baseTargets := map[string]map[string]string{}
+	for sent, fams := range docLinks {
+		kind, target, frag, ok := CanonicalServerTarget(sent, baseURL)
+		if !ok {
+			continue
+		}
+		ek := kind + "|" + target + "|" + frag
+		if exactTargets[ek] == nil {
+			exactTargets[ek] = map[string]string{}
+		}
+		for fam, w := range fams {
+			exactTargets[ek][fam] = w
+		}
+		if frag == "" {
+			bk := kind + "|" + target
+			if baseTargets[bk] == nil {
+				baseTargets[bk] = map[string]string{}
+			}
+			for fam, w := range fams {
+				baseTargets[bk][fam] = w
+			}
+		}
+	}
+
+	pick := func(fams map[string]string, wantFamily string, ref Reference, extraFrag string) (string, string, bool) {
+		if len(fams) == 0 {
+			return "", "", false
+		}
+		if w, ok := fams[wantFamily]; ok && extraFrag == "" {
+			raw := unwrapWrittenDest(w, wantFamily)
+			if ref.Kind == "angle" && !strings.HasPrefix(w, "<") {
+				return formatDestForRef(raw, ref, text), raw, true
+			}
+			return w, raw, true
+		}
+		var srcFam, srcWritten string
+		if w, ok := fams["markdown"]; ok {
+			srcFam, srcWritten = "markdown", w
+		} else if w, ok := fams["html"]; ok {
+			srcFam, srcWritten = "html", w
+		} else {
+			for k, w := range fams {
+				srcFam, srcWritten = k, w
+				break
+			}
+		}
+		raw := unwrapWrittenDest(srcWritten, srcFam)
+		fullRaw := raw
+		if extraFrag != "" && !strings.Contains(raw, "#") {
+			fullRaw += extraFrag
+		}
+		return formatDestForRef(fullRaw, ref, text), raw, true
+	}
+
 	var b strings.Builder
 	pos := 0
 	for _, ref := range Extract(text) {
@@ -766,9 +1041,32 @@ func Relink(text string, docLinks map[string]map[string]string) string {
 		if ref.Kind == "html" {
 			family = "html"
 		}
+		if kind, target, frag, ok := CanonicalServerTarget(ref.Path, baseURL); ok {
+			ek := kind + "|" + target + "|" + frag
+			var replacement, rawPath string
+			matched := false
+			if fams, hasExact := exactTargets[ek]; hasExact {
+				replacement, rawPath, matched = pick(fams, family, ref, "")
+			} else if kind == "entity" && frag != "" {
+				if fams, hasBase := baseTargets[kind+"|"+target]; hasBase {
+					replacement, rawPath, matched = pick(fams, family, ref, frag)
+				}
+			}
+			if matched {
+				if allow != nil {
+					diskPath, _, _ := strings.Cut(rawPath, "#")
+					if !allow(kind, target, diskPath) {
+						continue
+					}
+				}
+				b.WriteString(text[pos:ref.Start])
+				b.WriteString(replacement)
+				pos = ref.End
+				continue
+			}
+		}
 		byFamily := docLinks[html.UnescapeString(ref.Path)]
-		written, ok := byFamily[family]
-		if ok {
+		if written, ok := byFamily[family]; ok {
 			b.WriteString(text[pos:ref.Start])
 			b.WriteString(written)
 			pos = ref.End

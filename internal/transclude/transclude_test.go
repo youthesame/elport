@@ -854,3 +854,28 @@ func BenchmarkPlanManyReferences(b *testing.B) {
 		}
 	}
 }
+
+func TestSubpathCanonicalServerTargetAndEscapedFragments(t *testing.T) {
+	subBase := "https://example.test/lab"
+	if _, _, _, ok := transclude.CanonicalServerTarget("/experiments.php?mode=view&id=1", subBase); ok {
+		t.Fatal("root-relative /experiments.php must not match subpath baseURL /lab")
+	}
+	if _, _, _, ok := transclude.CanonicalServerTarget("../experiments.php?mode=view&id=1", subBase); ok {
+		t.Fatal("parent-escaping ../experiments.php must not match subpath baseURL /lab")
+	}
+	kind, target, frag, ok := transclude.CanonicalServerTarget("/lab/experiments.php?mode=view&id=7#foo%29bar", subBase)
+	if !ok || kind != "entity" || target != "experiments/7" || frag != "#foo%29bar" {
+		t.Fatalf("unexpected subpath target: ok=%v kind=%q target=%q frag=%q", ok, kind, target, frag)
+	}
+	kind, target, frag, ok = transclude.CanonicalServerTarget("experiments.php?mode=view&id=7#a%20b", subBase)
+	if !ok || kind != "entity" || target != "experiments/7" || frag != "#a%20b" {
+		t.Fatalf("unexpected relative target: ok=%v kind=%q target=%q frag=%q", ok, kind, target, frag)
+	}
+	docLinks := map[string]map[string]string{
+		"https://example.test/lab/experiments.php?mode=view&id=7": {"markdown": "other.md"},
+	}
+	relinked := transclude.RelinkTargets("[see](https://example.test/lab/experiments.php?mode=view&id=7#foo%29bar)", docLinks, subBase, nil)
+	if relinked != "[see](other.md#foo%29bar)" {
+		t.Fatalf("RelinkTargets broke escaped fragment: got %q", relinked)
+	}
+}

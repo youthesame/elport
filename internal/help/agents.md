@@ -1,6 +1,6 @@
 # Acting for a user
 
-elport enforces in code what it can check (conflicts, locks, HTML entities, hidden files, remote-linked paths).
+elport enforces in code what it can check (conflicts, locks, mode mismatches, hidden files, remote-linked paths).
 These rules cover the remaining choices where elport cannot tell whether the user or you asked for the action.
 
 ## Workflows
@@ -23,7 +23,7 @@ These rules cover the remaining choices where elport cannot tell whether the use
   `push` without `-n` are then refused; `elport whoami` shows `Mode      read-only (<source>)`. This is a local guardrail:
   `ELABFTW_BASE_URL` + `ELABFTW_API_KEY` still pick the key, and only a read-only eLabFTW API key is enforced by the server.
 - **Mirror & search**: `elport clone --all <dir>` (add `--scope team` for the team; skips entities tracked
-  elsewhere; HTML entities become read-only snapshots that stay fixed; re-run to add new ones, `elport pull <dir>`
+  elsewhere; creates local working copies for both HTML and Markdown entities; re-run to add new ones, `elport pull <dir>`
   updates working copies) → search locally with `rg`.
 
 ## Boundaries elport cannot check
@@ -32,8 +32,8 @@ An action the user explicitly asked for needs no second confirmation; confirm be
 
 - `elport new` / `elport comment`: immediately creates a remote entity (usually team-visible) or posts a comment
   others read; elport cannot delete either.
-- `--force` / `--confirm-remote`: overwrites a remote change (for HTML publish, `--confirm-remote <hash>` confirms the exact remote body reviewed by the user via `elport diff` or `elport view`; never copy a hash from a refusal message to auto-retry without user confirmation). On `remote changed`, follow push's message or show `elport diff` first.
-- `--yes`: skips confirmations for access beyond the team and uploads over 25 MiB; show `elport push -n` first.
+- `--force`: overwrites a remote change without merging. On `remote changed`, follow push's message or show `elport diff` first.
+- `--yes`: skips confirmations for access beyond the team, uploads over 25 MiB, and explicit format switches on non-empty entities; show `elport push -n` first.
 - `elport self-update`: replaces the elport binary itself (`--yes` skips its prompt); run `elport self-update --check`
   and get the user's go-ahead first.
 - `attachments:` / `read:` / `write:`: push warns on remote-linked paths because someone else wrote them; list a

@@ -80,11 +80,15 @@ func TestCLINewCloneAllAndPushPullMergeFlow(t *testing.T) {
 			id := nextID
 			nextID++
 			key := "experiments/" + strconvItoa(id)
+			ct := 1
+			if v, ok := body["content_type"].(float64); ok && (int(v) == 1 || int(v) == 2) {
+				ct = int(v)
+			}
 			entities[key] = map[string]any{
 				"id":           id,
 				"title":        body["title"],
 				"body":         "",
-				"content_type": 2,
+				"content_type": ct,
 				"userid":       1,
 				"team":         7,
 				"sharelink":    "https://example.invalid/e/" + strconvItoa(id),
@@ -182,10 +186,11 @@ func TestCLINewCloneAllAndPushPullMergeFlow(t *testing.T) {
 	}
 	htmlBytes, err := os.ReadFile(htmlPath)
 	if err != nil {
-		t.Fatalf("html snapshot missing: %v", err)
+		t.Fatalf("html working copy missing: %v", err)
 	}
-	if _, isDoc := frontmatter.TextMeta(string(htmlBytes)); isDoc {
-		t.Fatalf("html snapshot must not contain elport front matter: %q", htmlBytes)
+	htmlMeta, htmlBody, err := frontmatter.Parse(string(htmlBytes))
+	if err != nil || htmlMeta.Values["id"] != 11 || htmlMeta.Has("format") || htmlBody != "Rich text\n" {
+		t.Fatalf("html working copy unexpected: meta=%+v body=%q err=%v", htmlMeta, htmlBody, err)
 	}
 
 	dupDoc := filepath.Join(t.TempDir(), "dup.md")

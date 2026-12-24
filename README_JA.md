@@ -115,7 +115,7 @@ Raw data: [raw.csv](data/raw.csv)
 |---|---|---|
 | `id` | 正の整数 | `new` または初回 `push` で自動付与（手書き不要） |
 | `entity` | `experiments` \| `items` | 既定 `experiments` |
-| `format` | `markdown` \| `html` | 既定 `markdown`（`html` は一方向公開、下記参照） |
+| `format` | `html` \| `markdown` | 省略可。新規作成の既定は `html`、既存エンティティはサーバー側のモードに追従 |
 | `title` | 文字列 | 初回作成時はファイル名が既定 |
 | `tags` | リスト（単一値も可） | 追加のみ。`pull` ではローカルとリモートの和集合（削除は Web UI） |
 | `category` | ID または既存カテゴリ名 | 新規作成はしない |
@@ -126,8 +126,8 @@ Raw data: [raw.csv](data/raw.csv)
 | `attachments` | ローカルパスのリスト | 本文から参照せずにアップロードしたい添付ファイル |
 
 - **同期ルール**: `push` は前回同期から変更したキーだけを送信します（未編集・削除したキーはリモート値を維持）。未知のキーはエラーになります。
-- **`format: markdown`（既定）**: Markdown のまま送信し、`push` / `pull` / `merge` で双方向同期します。eLabFTW 5.x では `<figure>` 等のインライン HTML が表示されますが、eLabFTW 6.x では Markdown 本文中の生 HTML が除去されます。
-- **`format: html`（一方向公開）**: `elport new --format html "<title>"` で作成（既存の同期済みドキュメントに追記して移行も可能）。`push` 時に Markdown を HTML へ変換して送信し、`<figure>`・`<img width>`・`<sub>`/`<sup>`・`<s>`・表内 `<br>`・`$...$` 数式を保持します。`pull` はフロントマターのみ更新し、Web UI 側が編集された場合は `elport diff` 確認後に `elport push --confirm-remote <hash>` で上書きします（Markdown へ戻すには明示的に `format: markdown` を指定）。
+- **`format: html`**: 新規作成時の既定です。`push` 時に Markdown と `<figure>`・`<img width>`・`<sub>`/`<sup>`・`<s>`・表内 `<br>`・`$...$` 数式を HTML へ変換して送信し、`pull`・`clone`・`diff`・`merge`・`view` では未変更ブロックの記法を保ったまま HTML を `.md` へ逆変換して双方向同期します。
+- **`format: markdown`**: Markdown のまま `push` / `pull` / `merge` で双方向同期します。既存エンティティで `format:` を省略するとサーバー側のモードに追従し、ローカル base とモードが食い違う場合は停止します。明示的に `format:` を指定して空でないエンティティのモードを切り替えるときは確認プロンプトが出て、非対話時は `--yes` で承認します。
 
 </details>
 
@@ -206,7 +206,7 @@ npx skills add youthesame/elport
 
 詳しい使い方はバイナリに埋め込まれており、インストール済みのバージョンと常に一致します。
 
-- `elport help documents`: フロントマター、参照、添付、`format: html`、エンティティ間リンク（[原文](internal/help/documents.md)）
+- `elport help documents`: フロントマター、参照、添付、`format:`、エンティティ間リンク（[原文](internal/help/documents.md)）
 - `elport help workflow`: 同期ループ、競合、`pull` と `fetch`（[原文](internal/help/workflow.md)）
 - `elport help agents`: エージェント向けワークフロー、確認ルール、信頼できないリモート内容の扱い（[原文](internal/help/agents.md)）
 

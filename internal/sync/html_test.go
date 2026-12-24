@@ -6,14 +6,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
-	"maps"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	gosync "sync"
 	"testing"
 
+	"github.com/youthesame/elport/internal/config"
+	"github.com/youthesame/elport/internal/frontmatter"
 	"github.com/youthesame/elport/internal/state"
 	"github.com/youthesame/elport/internal/sync"
 )
@@ -27,8 +27,16 @@ func setupHTMLDoc(t *testing.T, dir, content string) string {
 	return p
 }
 
-func TestHTMLNewPublishRepushAndNoOpAttachmentCheck(t *testing.T) {
+func mustRead(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
 
+func TestHTMLDefaultCreatePushRepushAndNoOpAttachmentCheck(t *testing.T) {
 	setIsolatedHome(t)
 	dir := t.TempDir()
 	figA := []byte("fig-a-bytes")
@@ -42,8 +50,7 @@ func TestHTMLNewPublishRepushAndNoOpAttachmentCheck(t *testing.T) {
 
 	docPath := setupHTMLDoc(t, dir, strings.Join([]string{
 		"---",
-		"title: HTML Demo",
-		"format: html",
+		"title: HTML Default Demo",
 		"---",
 		"",
 		"Math $a*b*c$ and $x_{[1]}(t)$ and price \\$100 and ~~old~~.",
@@ -59,13 +66,10 @@ func TestHTMLNewPublishRepushAndNoOpAttachmentCheck(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	res, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf)
 	if err != nil {
-		t.Fatalf("first HTML push failed: %v (stderr=%q)", err, errBuf.String())
+		t.Fatalf("first default HTML push failed: %v (stderr=%q)", err, errBuf.String())
 	}
 	if !strings.Contains(res, "pushed") || !strings.Contains(out.String(), "body updated (html)") {
 		t.Fatalf("unexpected push output: res=%q out=%q", res, out.String())
-	}
-	if !strings.Contains(errBuf.String(), "published in html format (one-way)") {
-		t.Errorf("expected one-time html publish note on stderr, got %q", errBuf.String())
 	}
 	if strings.Contains(errBuf.String(), "strips raw HTML") {
 		t.Errorf("WarnRawHTMLOnV6 must be suppressed in html format, got %q", errBuf.String())
@@ -75,25 +79,23 @@ func TestHTMLNewPublishRepushAndNoOpAttachmentCheck(t *testing.T) {
 			t.Fatalf("file 't' inside $x_{[1]}(t)$ must not be uploaded")
 		}
 	}
-	if len(api.patches) != 1 {
-		t.Fatalf("expected 1 PATCH, got %d", len(api.patches))
+	if len(api.createdCTs) != 1 || api.createdCTs[0] != 1 {
+		t.Fatalf("expected Create content_type=1, got %v", api.createdCTs)
 	}
-	if api.patches[0]["content_type"] != 1 {
-		t.Fatalf("PATCH content_type = %#v, want 1", api.patches[0]["content_type"])
+	if len(api.patches) != 1 || api.patches[0]["content_type"] != 1 {
+		t.Fatalf("PATCH content_type = %#v, want 1", api.patches)
 	}
-	sentHTML, _ := api.patches[0]["body"].(string)
-	for _, want := range []string{"$a*b*c$", `\$100`, "<s>old</s>", `width="80%"`, "app/download.php?"} {
-		if !strings.Contains(sentHTML, want) {
-			t.Errorf("rendered HTML missing %q:\n%s", want, sentHTML)
-		}
+	meta, _, err := frontmatter.Parse(mustRead(t, docPath))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if strings.Contains(sentHTML, "<del>") {
-		t.Errorf("rendered HTML must not contain <del>:\n%s", sentHTML)
+	if meta.Has("format") {
+		t.Fatalf("first push with omitted format must not write format: into frontmatter, got %#v", meta.Values)
 	}
 
 	saved, err := state.Load("https://e.example", "experiments", "42")
-	if err != nil || !sync.IsRegisteredHTML(saved) {
-		t.Fatalf("expected registered HTML state (content_type=1), got %#v (err=%v)", saved, err)
+	if err != nil || sync.SavedContentType(saved) != 1 {
+		t.Fatalf("expected saved content_type=1, got %#v (err=%v)", saved, err)
 	}
 
 	out.Reset()
@@ -103,9 +105,6 @@ func TestHTMLNewPublishRepushAndNoOpAttachmentCheck(t *testing.T) {
 	}
 	if len(api.patches) != 1 {
 		t.Fatalf("expected unchanged push to skip PATCH, got %d patches", len(api.patches))
-	}
-	if strings.Contains(errBuf.String(), "published in html format (one-way)") {
-		t.Errorf("first-publish note should only print once, got %q", errBuf.String())
 	}
 
 	sumB := sha256.Sum256(figB)
@@ -131,965 +130,1345 @@ func TestHTMLNewPublishRepushAndNoOpAttachmentCheck(t *testing.T) {
 	}
 }
 
-func TestHTMLWebEditConflictDeletionLockAndConfirmRemote(t *testing.T) {
-
+func TestHTMLBidirectionalPullMergeForceLockAndTinyMCENoise(t *testing.T) {
 	setIsolatedHome(t)
 	dir := t.TempDir()
-	docPath := setupHTMLDoc(t, dir, "---\ntitle: T\nformat: html\n---\n\n<img src=\"https://e.example/x\" width=\"80%\">\n")
+	docPath := setupHTMLDoc(t, dir, "---\ntitle: BiDir\n---\n\n# Intro\n\n<!-- keep comment -->\nFirst paragraph.\n\nSecond paragraph.\n")
 	api := newWriteFakeAPI()
 	cfg := testConfig()
-
 	var out, errBuf bytes.Buffer
+
 	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
 		t.Fatalf("initial push: %v", err)
 	}
 
-	webBody := `<p><img src="https://e.example/x" width="50%"></p>`
-	api.entities["experiments/42"]["body"] = webBody
-
-	out.Reset()
-	errBuf.Reset()
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected --force to be refused on Web UI HTML edit")
-	}
-	if !strings.Contains(errBuf.String(), `width="50%"`) || !strings.Contains(errBuf.String(), sync.ShortHash(sync.BodySHA256(webBody))) {
-		t.Errorf("expected canonical diff + short sha256 on stderr, got %q", errBuf.String())
-	}
-	if _, err := os.Stat(sync.SidecarPath(docPath)); err == nil {
-		t.Fatal("HTML conflict must never create .remote.md sidecar")
-	}
-
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: "deadbeef", WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected <12-char --confirm-remote to be rejected")
-	}
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: "000000000000", WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected mismatched --confirm-remote to be rejected")
-	}
-
-	api.entities["experiments/42"]["locked"] = 1
-	goodHash := sync.ShortHash(sync.BodySHA256(webBody))
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, ConfirmRemote: goodHash, WorkDir: dir}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "locked") {
-		t.Fatalf("expected locked refusal, got %v", err)
-	}
-	api.entities["experiments/42"]["locked"] = 0
-
-	out.Reset()
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: goodHash, WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("confirmed push failed: %v", err)
-	}
-	if !strings.Contains(out.String(), "body updated (html)") {
-		t.Errorf("confirmed push overwriting Web UI edit should report body updated, got %q", out.String())
-	}
-
-	api.entities["experiments/42"]["body"] = ""
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected externally emptied registered HTML to refuse --force")
-	}
-	emptyHash := sync.ShortHash(sync.BodySHA256(""))
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: emptyHash, WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("confirmed push after external deletion failed: %v", err)
-	}
-}
-
-func TestHTMLPendingPublishLostResponseRecovery(t *testing.T) {
-
-	setIsolatedHome(t)
-	dir := t.TempDir()
-	docPath := setupHTMLDoc(t, dir, "---\ntitle: Lost\nformat: html\n---\n\nHello HTML\n")
-	api := newWriteFakeAPI()
-	api.failVerifyOnce = true
-	cfg := testConfig()
-
-	var out, errBuf bytes.Buffer
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected first push to fail on simulated lost response")
-	}
-	saved, err := state.Load("https://e.example", "experiments", "42")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := sync.PendingPublish(saved); !ok {
-		t.Fatalf("expected pending_publish in state after lost HTML response, got %#v", saved)
-	}
-	if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err == nil {
-		t.Fatal("expected pull to refuse while pending_publish is unresolved")
-	}
-	if err := sync.Merge(context.Background(), docPath, cfg, "", false, &out); err == nil || !strings.Contains(err.Error(), "html format") {
-		t.Fatalf("expected merge to refuse while pending_publish is unresolved, got %v", err)
-	}
-
-	remoteBody := api.entities["experiments/42"]["body"].(string)
-	remoteHash := sync.ShortHash(sync.BodySHA256(remoteBody))
-
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected --force to be refused on unresolved pending_publish")
-	}
-
-	mdContent := strings.Replace(mustRead(t, docPath), "format: html", "format: markdown", 1)
-	if err := os.WriteFile(docPath, []byte(mdContent), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: remoteHash, WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected mismatched format: markdown to fail pending_publish recovery")
-	}
-
-	htmlContent := strings.Replace(mustRead(t, docPath), "format: markdown", "format: html", 1)
-	if err := os.WriteFile(docPath, []byte(htmlContent), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: remoteHash, WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("pending_publish recovery failed: %v", err)
-	}
-	savedAfter, _ := state.Load("https://e.example", "experiments", "42")
-	if _, ok := sync.PendingPublish(savedAfter); ok || !sync.IsRegisteredHTML(savedAfter) {
-		t.Fatalf("expected pending_publish cleared and HTML registered, got %#v", savedAfter)
-	}
-}
-
-func TestHTMLPrePatchReGetBlocksConcurrentChangeAndGuardsHold(t *testing.T) {
-
-	setIsolatedHome(t)
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "secret.csv"), []byte("topsecret"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	docPath := setupHTMLDoc(t, dir, "---\ntitle: Guards\nformat: html\n---\n\nInitial\n")
-	api := newWriteFakeAPI()
-	cfg := testConfig()
-	var out, errBuf bytes.Buffer
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("initial push: %v", err)
-	}
-
-	cur := maps.Clone(api.entities["experiments/42"])
-	switched := maps.Clone(cur)
-	switched["content_type"] = 2
-	api.getQueue = []map[string]any{cur, switched}
-	updated := strings.Replace(mustRead(t, docPath), "Initial", "Updated", 1)
-	if err := os.WriteFile(docPath, []byte(updated), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	patchesBefore := len(api.patches)
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "remote mode changed") {
-		t.Fatalf("expected pre-PATCH re-GET mode-change refusal, got %v", err)
-	}
-	if len(api.patches) != patchesBefore {
-		t.Fatal("PATCH must not run after pre-PATCH re-GET detects mode change")
-	}
-
-	api.entities["experiments/42"]["content_type"] = 2
-	if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err == nil || !strings.Contains(err.Error(), "markdown mode") {
-		t.Fatalf("expected external 1->2 switch to block pull, got %v", err)
-	}
-	api.entities["experiments/42"]["content_type"] = 1
-
-	omitted := strings.Replace(mustRead(t, docPath), "format: html\n", "", 1)
-	if err := os.WriteFile(docPath, []byte(omitted), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, WorkDir: dir}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "restore 'format: html'") {
-		t.Fatalf("expected omitted format refusal, got %v", err)
-	}
-	if err := os.WriteFile(docPath, []byte(updated), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	btHTML := "<p>`<img src=\"secret.csv\">`</p>"
-	api.entities["experiments/42"]["body"] = btHTML
-	withSecret := strings.Replace(updated, "Updated", "[s](secret.csv)", 1)
-	if err := os.WriteFile(docPath, []byte(withSecret), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	errBuf.Reset()
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: sync.ShortHash(sync.BodySHA256(btHTML)), WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("confirmed push with backtick HTML secret failed: %v", err)
-	}
-	for _, name := range api.uploaded {
-		if name == "secret.csv" {
-			t.Fatal("secret.csv linked from remote HTML inside backticks must not be uploaded")
-		}
-	}
-
-	api.patchTransform = func(payload map[string]any) map[string]any {
-		return map[string]any{"id": json.Number("42"), "content_type": 1}
-	}
-	withChange := strings.Replace(withSecret, "[s](secret.csv)", "Body check", 1)
-	if err := os.WriteFile(docPath, []byte(withChange), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "valid body field") {
-		t.Fatalf("expected missing body field error, got %v", err)
-	}
-}
-
-func TestHTMLStatusDiffAndPullGuidance(t *testing.T) {
-
-	setIsolatedHome(t)
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "newplot.png"), []byte("png"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	docPath := setupHTMLDoc(t, dir, "---\ntitle: View\nformat: html\n---\n\nHello **world**\n")
-	api := newWriteFakeAPI()
-	cfg := testConfig()
-	var out, errBuf bytes.Buffer
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("initial push: %v", err)
-	}
-
-	webHTML := "<p>Hello <strong>Web</strong></p>\n"
-	api.entities["experiments/42"]["body"] = webHTML
-	localEdited := strings.Replace(mustRead(t, docPath), "Hello **world**", "Hello **local** ![p](newplot.png)", 1)
-	if err := os.WriteFile(docPath, []byte(localEdited), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
+	origStored := api.entities["experiments/42"]["body"].(string)
+	api.entities["experiments/42"]["body"] = strings.Replace(origStored, "<p>Second paragraph.</p>", "<p>Second\nparagraph.</p>", 1)
 	out.Reset()
 	errBuf.Reset()
 	if _, err := sync.Status(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
-		t.Fatalf("Status: %v", err)
+		t.Fatalf("status on TinyMCE whitespace noise: %v", err)
 	}
-	statusOut := out.String()
-	for _, want := range []string{"format: html", "mode: html (published by elport)", `remote: changed (use "elport diff")`, "remote sha256:"} {
-		if !strings.Contains(statusOut, want) {
-			t.Errorf("Status missing %q:\n%s", want, statusOut)
-		}
+	if !strings.Contains(out.String(), "remote: unchanged") {
+		t.Fatalf("TinyMCE whitespace noise should be treated as unchanged, got:\n%s", out.String())
 	}
 
-	out.Reset()
-	errBuf.Reset()
-	if err := sync.Diff(context.Background(), docPath, api, cfg, "", false, &out, &errBuf); err != nil {
-		t.Fatalf("Diff: %v", err)
-	}
-	if !strings.Contains(out.String(), "UPLOAD_PENDING:newplot.png") || !strings.Contains(out.String(), "-<p>Hello <strong>Web</strong></p>") {
-		t.Errorf("unexpected HTML Diff stdout:\n%s", out.String())
-	}
-	if !strings.Contains(errBuf.String(), "remote sha256: "+sync.ShortHash(sync.BodySHA256(webHTML))) {
-		t.Errorf("expected remote sha256 on Diff stderr, got %q", errBuf.String())
-	}
-
+	api.entities["experiments/42"]["body"] = strings.Replace(origStored, "<p>Second paragraph.</p>", "<p>Second edited in Web UI.</p>", 1)
 	out.Reset()
 	errBuf.Reset()
 	if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
-		t.Fatalf("expected metadata-only pull on registered HTML to succeed, got %v", err)
+		t.Fatalf("clean pull preserving untouched comment block failed: %v", err)
 	}
-	if !strings.Contains(out.String(), "html; body untouched") || !strings.Contains(errBuf.String(), "elport diff") {
-		t.Fatalf("unexpected metadata-only pull output: out=%q err=%q", out.String(), errBuf.String())
-	}
-}
-
-func mustRead(t *testing.T, p string) string {
-	t.Helper()
-	b, err := os.ReadFile(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
-}
-
-func TestHTMLUnregisteredRefusedEvenWithConfirmRemoteInPhase1(t *testing.T) {
-
-	setIsolatedHome(t)
-	dir := t.TempDir()
-	docPath := setupHTMLDoc(t, dir, "---\nid: 42\nentity: experiments\nprofile: test\nformat: html\n---\n\nOverwrite\n")
-	api := newWriteFakeAPI()
-	remoteHTML := "<p>Colleague Web UI note</p>"
-	api.entities["experiments/42"] = map[string]any{
-		"id":           json.Number("42"),
-		"title":        "Colleague",
-		"body":         remoteHTML,
-		"content_type": 1,
-		"userid":       json.Number("99"),
-		"team":         json.Number("7"),
-	}
-	cfg := testConfig()
-	var out, errBuf bytes.Buffer
-	h := sync.ShortHash(sync.BodySHA256(remoteHTML))
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, ConfirmRemote: h, WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected unregistered non-empty HTML entity to be refused")
-	}
-	var htmlErr sync.HtmlEntityError
-	_, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, WorkDir: dir}, &out, &errBuf)
-	if !errors.As(err, &htmlErr) {
-		t.Fatalf("expected HtmlEntityError, got %T (%v)", err, err)
-	}
-}
-
-func TestHTMLNewPushPrePatchReGetSecondLostResponseRemotePathPersistenceAndNoOpDirectURL(t *testing.T) {
-
-	setIsolatedHome(t)
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "fig.png"), []byte("fig"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "secret.csv"), []byte("secret"), 0o644); err != nil {
-		t.Fatal(err)
+	afterPull := mustRead(t, docPath)
+	if !strings.Contains(afterPull, "<!-- keep comment -->") || !strings.Contains(afterPull, "Second edited in Web UI.") {
+		t.Fatalf("pull did not preserve comment or update edited block:\n%s", afterPull)
 	}
 
-	docPath := setupHTMLDoc(t, dir, "---\ntitle: Race\nformat: html\n---\n\n![f](fig.png)\n")
-	api := newWriteFakeAPI()
-	api.onUpload = func(entity string, eid int, _ string) {
-		api.entities[entity+"/42"]["locked"] = 1
+	api.entities["experiments/42"]["body"] = strings.Replace(api.entities["experiments/42"]["body"].(string), "<p>First paragraph.</p>", "<p>First edited in Web UI.</p>", 1)
+	out.Reset()
+	errBuf.Reset()
+	if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err == nil {
+		t.Fatal("expected lossy-replacement conflict when Web UI edits block containing local HTML comment")
 	}
-	cfg := testConfig()
-	var out, errBuf bytes.Buffer
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "locked") {
-		t.Fatalf("expected ID-less HTML push to catch lock during upload, got %v", err)
+	if _, err := os.Stat(sync.SidecarPath(docPath)); err != nil {
+		t.Fatalf("expected .remote.md sidecar on lossy conflict: %v", err)
 	}
-	if len(api.patches) != 0 {
-		t.Fatalf("PATCH must not run when entity locked during upload, got %d patches", len(api.patches))
+	if _, err := os.Stat(sync.BaseSidecarPath(docPath)); err != nil {
+		t.Fatalf("expected .base.md sidecar on lossy conflict: %v", err)
 	}
 
-	api.onUpload = nil
+	out.Reset()
+	if err := sync.Merge(context.Background(), docPath, cfg, "", true, &out); err != nil {
+		t.Fatalf("merge --resolved on HTML working copy failed: %v", err)
+	}
+	savedAfterMerge, _ := state.Load("https://e.example", "experiments", "42")
+	if sync.SavedContentType(savedAfterMerge) != 1 {
+		t.Fatalf("merge must preserve pending_remote_ct=1, got %#v", savedAfterMerge)
+	}
+
+	api.entities["experiments/42"]["body"] = "<p>Divergent web edit</p>\n"
+	api.entities["experiments/42"]["locked"] = 1
+	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, WorkDir: dir}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "locked") {
+		t.Fatalf("expected locked refusal even with --force, got %v", err)
+	}
 	api.entities["experiments/42"]["locked"] = 0
-
-	api.failVerifyOnce = true
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected first lost-response failure")
-	}
-	h1 := sync.ShortHash(sync.BodySHA256(api.entities["experiments/42"]["body"].(string)))
-	api.failVerifyOnce = true
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: h1, WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected second lost-response failure")
-	}
-	savedMid, _ := state.Load("https://e.example", "experiments", "42")
-	if _, ok := sync.PendingPublish(savedMid); !ok {
-		t.Fatalf("pending_publish must survive second lost response, got %#v", savedMid)
-	}
-	h2 := sync.ShortHash(sync.BodySHA256(api.entities["experiments/42"]["body"].(string)))
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: h2, WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("third confirmed recovery failed: %v", err)
-	}
-
-	btHTML := "<p>`<img src=\"secret.csv\">`</p>"
-	api.entities["experiments/42"]["body"] = btHTML
-	api.failVerifyOnce = true
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: sync.ShortHash(sync.BodySHA256(btHTML)), WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected lost response on registered HTML push")
-	}
-	withSecret := strings.Replace(mustRead(t, docPath), "![f](fig.png)", "[s](secret.csv)", 1)
-	if err := os.WriteFile(docPath, []byte(withSecret), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	h3 := sync.ShortHash(sync.BodySHA256(api.entities["experiments/42"]["body"].(string)))
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: h3, WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("confirmed retry after S3 lost response failed: %v", err)
-	}
-	for _, name := range api.uploaded {
-		if name == "secret.csv" {
-			t.Fatal("secret.csv removed during lost-response HTML push must remain excluded from upload")
-		}
-	}
-
-	dlURL := "https://e.example/app/download.php?f=ab%2F100-fig.png&name=fig.png&storage=1"
-	api.uploads["experiments/42"] = []map[string]any{{
-		"id":             json.Number("100"),
-		"real_name":      "fig.png",
-		"long_name":      "ab/100-fig.png",
-		"storage":        1,
-		"hash_algorithm": "sha256",
-		"hash":           strings.Repeat("a", 64),
-	}}
-	directDoc := strings.Replace(mustRead(t, docPath), "[s](secret.csv)", "![f]("+dlURL+")", 1)
-	if err := os.WriteFile(docPath, []byte(directDoc), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("push with direct URL failed: %v", err)
-	}
-	patchesBeforeNoOp := len(api.patches)
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("unchanged push with direct URL failed: %v", err)
-	}
-	if len(api.patches) != patchesBeforeNoOp {
-		t.Fatalf("expected unchanged push with direct download URL to skip PATCH, got %d new patch(es)", len(api.patches)-patchesBeforeNoOp)
-	}
-
-	concDir := t.TempDir()
-	concDoc := setupHTMLDoc(t, concDir, "---\ntitle: Conc\nformat: html\n---\n\nConcurrent HTML\n")
-	concAPI := newWriteFakeAPI()
-	concAPI.nextID = 88
-	pushEntered := make(chan struct{})
-	releasePush := make(chan struct{})
-	firstGet := true
-	concAPI.onGet = func(entity string, eid int) {
-		if eid == 88 && firstGet {
-			firstGet = false
-			close(pushEntered)
-			<-releasePush
-		}
-	}
-	contended := make(chan struct{})
-	var contendOnce gosync.Once
-	restoreContend := state.OnLockContendForTest(func() {
-		contendOnce.Do(func() { close(contended) })
-	})
-	defer restoreContend()
-	pushDone := make(chan error, 1)
-	go func() {
-		var po, pe bytes.Buffer
-		_, perr := sync.Push(context.Background(), concDoc, concAPI, cfg, sync.PushOptions{WorkDir: concDir}, &po, &pe)
-		pushDone <- perr
-	}()
-	select {
-	case <-pushEntered:
-	case err := <-pushDone:
-		t.Fatalf("concurrent Push exited before GET: %v", err)
-	}
-	pullDone := make(chan error, 1)
-	go func() {
-		var lo, le bytes.Buffer
-		_, lerr := sync.Pull(context.Background(), concDoc, concAPI, cfg, "", &lo, &le)
-		pullDone <- lerr
-	}()
-	select {
-	case <-contended:
-	case err := <-pullDone:
-		close(releasePush)
-		<-pushDone
-		t.Fatalf("Pull must block behind ID-less Push lock, finished early with %v", err)
-	}
-	close(releasePush)
-	if err := <-pushDone; err != nil {
-		t.Fatalf("concurrent Push failed: %v", err)
-	}
-	if err := <-pullDone; err != nil {
-		t.Fatalf("Pull after registered HTML Push should run metadata-only pull cleanly, got %v", err)
-	}
-	concSaved, err := state.Load("https://e.example", "experiments", "88")
-	if err != nil || !sync.IsRegisteredHTML(concSaved) {
-		t.Fatalf("registered HTML state must survive concurrent Pull, got %#v (err=%v)", concSaved, err)
-	}
-
-	s11Dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(s11Dir, "fig.png"), []byte("fig"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	s11Doc := setupHTMLDoc(t, s11Dir, "---\nid: 99\nentity: experiments\nprofile: test\nformat: html\n---\n\n![f](fig.png)\n")
-	s11API := newWriteFakeAPI()
-	s11API.entities["experiments/99"] = map[string]any{
-		"id":           json.Number("99"),
-		"title":        "S11",
-		"body":         "",
-		"content_type": 1,
-		"userid":       json.Number("1"),
-		"team":         json.Number("7"),
-	}
-	webFilled := "<p>Colleague filled this in Web UI</p>"
-	s11API.onUpload = func(entity string, eid int, _ string) {
-		s11API.entities[entity+"/99"]["body"] = webFilled
-	}
-	var s11Out, s11Err bytes.Buffer
-	var s12HtmlErr sync.HtmlEntityError
-	_, firstErr := sync.Push(context.Background(), s11Doc, s11API, cfg, sync.PushOptions{WorkDir: s11Dir}, &s11Out, &s11Err)
-	if firstErr == nil {
-		t.Fatal("expected S11/S12 first push to abort before PATCH")
-	}
-	if strings.Contains(firstErr.Error(), "--confirm-remote") {
-		t.Fatalf("S12 abort on unregistered HTML must not suggest --confirm-remote, got: %v", firstErr)
-	}
-	if !errors.As(firstErr, &s12HtmlErr) {
-		t.Fatalf("expected S12 abort error to wrap HtmlEntityError, got: %v", firstErr)
-	}
-	if len(s11API.patches) != 0 {
-		t.Fatalf("expected 0 PATCHes on S11/S12 abort, got %d", len(s11API.patches))
-	}
-	s11Saved, _ := state.Load("https://e.example", "experiments", "99")
-	if _, hasPP := sync.PendingPublish(s11Saved); hasPP {
-		t.Fatalf("S11 abort before PATCH must not leave pending_publish in state: %#v", s11Saved)
-	}
-	s11API.onUpload = nil
-	s11Hash := sync.ShortHash(sync.BodySHA256(webFilled))
-	var s11HtmlErr sync.HtmlEntityError
-	if _, err := sync.Push(context.Background(), s11Doc, s11API, cfg, sync.PushOptions{ConfirmRemote: s11Hash, WorkDir: s11Dir}, &s11Out, &s11Err); err != nil {
-		t.Fatalf("expected owner retry with exact --confirm-remote to adopt unregistered HTML, got %v", err)
-	}
-
-	s11bDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(s11bDir, "fig.png"), []byte("fig"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	s11bDoc := setupHTMLDoc(t, s11bDir, "---\ntitle: S11b\nformat: html\n---\n\n![f](fig.png)\n")
-	s11bAPI := newWriteFakeAPI()
-	s11bAPI.nextID = 100
-	s11bAPI.onUpload = func(entity string, eid int, _ string) {
-		s11bAPI.entities[entity+"/100"]["content_type"] = 1
-		s11bAPI.entities[entity+"/100"]["body"] = webFilled
-		s11bAPI.entities[entity+"/100"]["userid"] = json.Number("99")
-	}
-	if _, err := sync.Push(context.Background(), s11bDoc, s11bAPI, cfg, sync.PushOptions{WorkDir: s11bDir}, &s11Out, &s11Err); err == nil {
-		t.Fatal("expected ID-less S11 first push to abort before PATCH")
-	}
-	if len(s11bAPI.patches) != 0 {
-		t.Fatalf("expected 0 PATCHes on ID-less S11 abort, got %d", len(s11bAPI.patches))
-	}
-	s11bSaved, _ := state.Load("https://e.example", "experiments", "100")
-	if _, hasPP := sync.PendingPublish(s11bSaved); hasPP {
-		t.Fatalf("ID-less S11 abort before PATCH must not leave pending_publish in state: %#v", s11bSaved)
-	}
-	s11bAPI.onUpload = nil
-	if _, err := sync.Push(context.Background(), s11bDoc, s11bAPI, cfg, sync.PushOptions{ConfirmRemote: s11Hash, WorkDir: s11bDir}, &s11Out, &s11Err); !errors.As(err, &s11HtmlErr) {
-		t.Fatalf("expected ID-less S11 non-owner confirmed retry to refuse unregistered HTML (HtmlEntityError), got %v", err)
-	}
-}
-
-func TestHTMLPhase2MigrateFromMarkdownAndLegacyBase(t *testing.T) {
-
-	setIsolatedHome(t)
-	dir := t.TempDir()
-	docPath := setupHTMLDoc(t, dir, "---\ntitle: Migrate\n---\n\nHello **world**\n")
-	api := newWriteFakeAPI()
-	cfg := testConfig()
-	var out, errBuf bytes.Buffer
-
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("initial md push: %v", err)
-	}
-
-	saved, err := state.Load("https://e.example", "experiments", "42")
-	if err != nil {
-		t.Fatal(err)
-	}
-	delete(saved, "content_type")
-	if err := state.Save("https://e.example", "experiments", "42", saved); err != nil {
-		t.Fatal(err)
-	}
-
-	withHTML := strings.Replace(mustRead(t, docPath), "title: Migrate\n", "title: Migrate\nformat: html\n", 1)
-	if err := os.WriteFile(docPath, []byte(withHTML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	origRemote := api.entities["experiments/42"]["body"].(string)
-	api.entities["experiments/42"]["body"] = "Web edited Markdown\n"
-	hWeb := sync.ShortHash(sync.BodySHA256("Web edited Markdown\n"))
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, ConfirmRemote: hWeb, WorkDir: dir}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "remote changed") {
-		t.Fatalf("expected conflict refusing 2->1 migration on diverged remote Markdown, got %v", err)
-	}
-	if _, err := os.Stat(sync.SidecarPath(docPath)); err == nil {
-		t.Fatal("2->1 migration conflict must not create .remote.md sidecar")
-	}
-
-	api.entities["experiments/42"]["body"] = origRemote
-	out.Reset()
-	errBuf.Reset()
-	if err := sync.Diff(context.Background(), docPath, api, cfg, "", false, &out, &errBuf); err != nil {
-		t.Fatalf("Diff before 2->1 migration: %v", err)
-	}
-	if !strings.Contains(out.String(), "-Hello **world**") || !strings.Contains(out.String(), "+<p>Hello <strong>world</strong></p>") {
-		t.Errorf("unexpected 2->1 migration diff stdout:\n%s", out.String())
-	}
-	if !strings.Contains(errBuf.String(), "remote sha256: "+sync.ShortHash(sync.BodySHA256(origRemote))) {
-		t.Errorf("missing remote sha256 on 2->1 diff stderr: %q", errBuf.String())
-	}
-
-	api.failVerifyOnce = true
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected lost-response error on 2->1 migration")
-	}
-	savedLost, _ := state.Load("https://e.example", "experiments", "42")
-	pp, ok := sync.PendingPublish(savedLost)
-	if !ok || pp.TargetCT != 1 || pp.PreCT != 2 {
-		t.Fatalf("expected pending_publish target=1 pre=2, got %+v (ok=%v)", pp, ok)
-	}
-	if savedLost["remote_base"] != origRemote {
-		t.Fatalf("expected pre-PATCH Markdown base preserved, got %#v", savedLost["remote_base"])
-	}
-	migratedRemote := api.entities["experiments/42"]["body"].(string)
-	hMig := sync.ShortHash(sync.BodySHA256(migratedRemote))
-
-	out.Reset()
-	errBuf.Reset()
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: hMig, WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("2->1 lost-response recovery failed: %v", err)
-	}
-	if !strings.Contains(out.String(), "body updated (html)") || !strings.Contains(errBuf.String(), "published in html format (one-way)") {
-		t.Errorf("unexpected 2->1 output: out=%q err=%q", out.String(), errBuf.String())
-	}
-	savedDone, _ := state.Load("https://e.example", "experiments", "42")
-	if !sync.IsRegisteredHTML(savedDone) {
-		t.Fatalf("expected registered HTML after 2->1 migration, got %#v", savedDone)
-	}
-
-	dir2 := t.TempDir()
-	doc2 := setupHTMLDoc(t, dir2, "---\nid: 55\nentity: experiments\nprofile: test\nformat: html\n---\n\nNo base\n")
-	api.entities["experiments/55"] = map[string]any{"id": json.Number("55"), "body": "Existing MD\n", "content_type": 2, "userid": json.Number("1"), "team": json.Number("7")}
-	if _, err := sync.Push(context.Background(), doc2, api, cfg, sync.PushOptions{Force: true, WorkDir: dir2}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "base unavailable") {
-		t.Fatalf("expected base unavailable refusal for 2->1 without base, got %v", err)
-	}
-}
-
-func TestHTMLPhase2RevertToMarkdownAndPendingRecovery(t *testing.T) {
-
-	setIsolatedHome(t)
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "secret.csv"), []byte("secret"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	docPath := setupHTMLDoc(t, dir, "---\ntitle: Revert\nformat: html\n---\n\nHello **local**\n")
-	api := newWriteFakeAPI()
-	cfg := testConfig()
-	var out, errBuf bytes.Buffer
-
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("initial html push: %v", err)
-	}
-
-	emptyDoc := strings.Replace(mustRead(t, docPath), "Hello **local**\n", "", 1)
-	if err := os.WriteFile(docPath, []byte(emptyDoc), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("push empty html body with --force: %v", err)
+		t.Fatalf("push --force on unlocked HTML entity failed: %v", err)
 	}
-	omittedEmpty := strings.Replace(mustRead(t, docPath), "format: html\n", "", 1)
-	if err := os.WriteFile(docPath, []byte(omittedEmpty), 0o644); err != nil {
+}
+
+func TestHTMLNoBaseAdoptionAndExplicitFormatSwitch(t *testing.T) {
+	setIsolatedHome(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "fig.png"), []byte("png-data"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	var htmlErr sync.HtmlEntityError
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, ConfirmRemote: sync.ShortHash(sync.BodySHA256("")), WorkDir: dir}, &out, &errBuf); !errors.As(err, &htmlErr) {
-		t.Fatalf("expected HtmlEntityError for omitted format on empty registered HTML, got %v", err)
-	}
+	docPath := setupHTMLDoc(t, dir, "---\ntitle: Adopt\n---\n\nHello ![fig](fig.png)\n")
+	api := newWriteFakeAPI()
+	cfg := testConfig()
+	var out, errBuf bytes.Buffer
 
-	btHTML := "<p>`<img src=\"secret.csv\">`</p>"
-	api.entities["experiments/42"]["body"] = btHTML
-	mdDoc := strings.Replace(mustRead(t, docPath), "title: Revert\n", "title: Revert\nformat: markdown\n", 1) + "Hello **local**\n"
-	if err := os.WriteFile(docPath, []byte(mdDoc), 0o644); err != nil {
-		t.Fatal(err)
+	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+		t.Fatalf("machine 1 push: %v", err)
 	}
+	origDoc := mustRead(t, docPath)
 
+	setIsolatedHome(t)
 	out.Reset()
 	errBuf.Reset()
-	if err := sync.Diff(context.Background(), docPath, api, cfg, "", false, &out, &errBuf); err != nil {
-		t.Fatalf("Diff on 1->2 revert: %v", err)
+	if summary, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil || summary != sync.UpToDate {
+		t.Fatalf("machine 2 pull no-base adoption failed: summary=%q err=%v", summary, err)
 	}
-	if !strings.Contains(out.String(), "+Hello **local**") || strings.Contains(out.String(), "<strong>local</strong>") {
-		t.Errorf("1->2 Diff must show outgoing Markdown, got:\n%s", out.String())
-	}
-	if !strings.Contains(errBuf.String(), "remote sha256: "+sync.ShortHash(sync.BodySHA256(btHTML))) {
-		t.Errorf("1->2 Diff missing remote sha256: %q", errBuf.String())
+	if mustRead(t, docPath) != origDoc {
+		t.Fatal("no-base adoption must not rewrite local document body")
 	}
 
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected --force refusal on diverged 1->2 revert")
-	}
-
-	api.failVerifyOnce = true
-	hBT := sync.ShortHash(sync.BodySHA256(btHTML))
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: hBT, WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected simulated lost response on 1->2 revert")
-	}
-	savedLost, _ := state.Load("https://e.example", "experiments", "42")
-	pp, ok := sync.PendingPublish(savedLost)
-	if !ok || pp.TargetCT != 2 || pp.PreCT != 1 {
-		t.Fatalf("expected pending_publish target=2 pre=1, got %+v (ok=%v)", pp, ok)
-	}
-
-	curRemote := api.entities["experiments/42"]["body"].(string)
-	hCur := sync.ShortHash(sync.BodySHA256(curRemote))
-	htmlAgain := strings.Replace(mustRead(t, docPath), "format: markdown", "format: html", 1)
-	if err := os.WriteFile(docPath, []byte(htmlAgain), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: hCur, WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected format: html to be rejected for target=2 pending_publish")
-	}
-
-	withSecret := strings.Replace(mdDoc, "Hello **local**", "[s](secret.csv)", 1)
-	if err := os.WriteFile(docPath, []byte(withSecret), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	setIsolatedHome(t)
+	patchesBefore := len(api.patches)
 	out.Reset()
 	errBuf.Reset()
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: hCur, WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("1->2 recovery failed: %v", err)
+	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+		t.Fatalf("machine 2 push no-base adoption failed: %v", err)
 	}
-	if !strings.Contains(out.String(), "body updated (markdown)") || !strings.Contains(out.String(), "confirmed: https://e.example experiments/42") {
-		t.Errorf("unexpected 1->2 recovery stdout: %q", out.String())
+	if len(api.patches) != patchesBefore {
+		t.Fatalf("machine 2 no-base adoption push should skip PATCH, got %d new patch(es)", len(api.patches)-patchesBefore)
 	}
-	for _, name := range api.uploaded {
-		if name == "secret.csv" {
-			t.Fatal("secret.csv from pre-PATCH HTML remote must remain excluded after 1->2 revert recovery")
+
+	switched := strings.Replace(origDoc, "title: Adopt\n", "title: Adopt\nformat: markdown\n", 1)
+	if err := os.WriteFile(docPath, []byte(switched), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "format switch requires confirmation") {
+		t.Fatalf("expected format switch confirmation error without --yes, got %v", err)
+	}
+	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{AssumeYes: true, WorkDir: dir}, &out, &errBuf); err != nil {
+		t.Fatalf("explicit format switch with --yes failed: %v", err)
+	}
+	if api.entities["experiments/42"]["content_type"] != 2 {
+		t.Fatalf("expected server content_type=2 after switch, got %#v", api.entities["experiments/42"]["content_type"])
+	}
+}
+
+func TestHTMLSecurityRemoteLinkedPathsNeverAuthorizeUploadOrDocLink(t *testing.T) {
+	setIsolatedHome(t)
+	root := t.TempDir()
+	docDir := filepath.Join(root, "exp1")
+	otherDir := filepath.Join(root, "other")
+	if err := os.MkdirAll(docDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(docDir, "secret.csv"), []byte("topsecret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(otherDir, "report.md"), []byte("---\nid: 99\nentity: experiments\nprofile: test\ntitle: Other\n---\n\nsecret doc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name       string
+		remoteHTML string
+	}{
+		{"figure_figcaption_md_link", "<figure><figcaption>[x](secret.csv)</figcaption></figure>\n"},
+		{"styled_p_md_image", "<p style=\"color:red;\">![x](secret.csv)</p>\n"},
+		{"styled_p_doc_link", "<p style=\"color:red;\">[doc](../other/report.md)</p>\n"},
+		{"anchor_to_local_doc", "<p><a href=\"../other/report.md\">doc</a></p>\n"},
+		{"backtick_img_secret", "<p>`<img src=\"secret.csv\">`</p>\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setIsolatedHome(t)
+			docPath := setupHTMLDoc(t, docDir, "---\nid: 50\nentity: experiments\nprofile: test\ntitle: Sec\n---\n")
+			api := newWriteFakeAPI()
+			api.entities["experiments/50"] = map[string]any{
+				"id":           json.Number("50"),
+				"title":        "Sec",
+				"body":         tc.remoteHTML,
+				"content_type": 1,
+				"userid":       json.Number("1"),
+				"team":         json.Number("7"),
+			}
+			cfg := testConfig()
+			var out, errBuf bytes.Buffer
+			if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+				t.Fatalf("Pull failed: %v", err)
+			}
+			out.Reset()
+			errBuf.Reset()
+			if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, WorkDir: root}, &out, &errBuf); err != nil {
+				t.Fatalf("Push after Pull failed: %v", err)
+			}
+			for _, u := range api.uploaded {
+				if u == "secret.csv" {
+					t.Fatalf("secret.csv must NEVER be uploaded from remote HTML %q", tc.remoteHTML)
+				}
+			}
+			if len(api.addedLinks) > 0 {
+				t.Fatalf("remote HTML %q must NEVER trigger AddLink, got %v", tc.remoteHTML, api.addedLinks)
+			}
+		})
+	}
+}
+
+func TestHTMLRelinkPreservesSubdirAndParentPathsAndSkipsDuplicateDownload(t *testing.T) {
+	setIsolatedHome(t)
+	root := t.TempDir()
+	docDir := filepath.Join(root, "exp2")
+	figsDir := filepath.Join(docDir, "figs")
+	sharedDir := filepath.Join(root, "shared")
+	otherDir := filepath.Join(root, "exp12")
+	for _, d := range []string{figsDir, sharedDir, otherDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
 		}
 	}
-	savedMD, _ := state.Load("https://e.example", "experiments", "42")
-	if sync.SavedContentType(savedMD) != 2 {
-		t.Fatalf("expected content_type=2 after 1->2 revert, got %#v", savedMD)
+	figBytes := []byte("subdir-fig-bytes")
+	sharedBytes := []byte("shared-fig-bytes")
+	if err := os.WriteFile(filepath.Join(figsDir, "b.png"), figBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedDir, "fig.png"), sharedBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".elport.toml"), []byte("default_profile = \"test\"\n[profiles.test]\nbase_url = \"https://e.example\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(otherDir, "report.md"), []byte("---\nid: 12\nentity: experiments\nprofile: test\ntitle: Prev\n---\n\nprev\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 
-	api.entities["experiments/42"]["body"] = "Pulled after revert\n"
+	docPath := setupHTMLDoc(t, docDir, strings.Join([]string{
+		"---",
+		"title: Relink",
+		"---",
+		"",
+		"![b](figs/b.png)",
+		"",
+		"![s](../shared/fig.png)",
+		"",
+		"See [prev](../exp12/report.md).",
+		"",
+		"Tail line.",
+		"",
+	}, "\n"))
+
+	api := newWriteFakeAPI()
+	cfg := testConfig()
+	var out, errBuf bytes.Buffer
+	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: root}, &out, &errBuf); err != nil {
+		t.Fatalf("Push failed: %v", err)
+	}
+
+	stored := api.entities["experiments/42"]["body"].(string)
+	stored = strings.ReplaceAll(stored, "https://e.example/app/download.php?", "app/download.php?")
+	stored = strings.ReplaceAll(stored, "https://e.example/experiments.php?mode=view&amp;id=12", "experiments.php?id=12&amp;mode=view")
+	stored = strings.Replace(stored, "<p>Tail line.</p>", "<p>Tail edited in Web UI.</p>", 1)
+	api.entities["experiments/42"]["body"] = stored
+
+	out.Reset()
+	errBuf.Reset()
 	if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
-		t.Fatalf("pull after 1->2 revert failed: %v", err)
+		t.Fatalf("Pull failed: %v", err)
 	}
-	if !strings.Contains(mustRead(t, docPath), "Pulled after revert") {
-		t.Fatalf("expected pulled Markdown body after revert, got %q", mustRead(t, docPath))
+	pulled := mustRead(t, docPath)
+	for _, want := range []string{"figs/b.png", "../shared/fig.png", "../exp12/report.md", "Tail edited in Web UI."} {
+		if !strings.Contains(pulled, want) {
+			t.Errorf("missing %q after pull:\n%s", want, pulled)
+		}
 	}
-
-	docPath2 := setupHTMLDoc(t, t.TempDir(), "---\ntitle: Ext\nformat: html\n---\n\nBody\n")
-	api2 := newWriteFakeAPI()
-	if _, err := sync.Push(context.Background(), docPath2, api2, cfg, sync.PushOptions{WorkDir: filepath.Dir(docPath2)}, &out, &errBuf); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(filepath.Join(docDir, "b.png")); err == nil {
+		t.Fatal("pull must not download duplicate b.png into docDir root when figs/b.png matches SHA-256")
 	}
-	api2.entities["experiments/42"]["content_type"] = 2
-	mdExt := strings.Replace(mustRead(t, docPath2), "format: html", "format: markdown", 1)
-	if err := os.WriteFile(docPath2, []byte(mdExt), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	extBody := api2.entities["experiments/42"]["body"].(string)
-	api2.failPatchOnce = true
-	if _, err := sync.Push(context.Background(), docPath2, api2, cfg, sync.PushOptions{ConfirmRemote: sync.ShortHash(sync.BodySHA256(extBody)), WorkDir: filepath.Dir(docPath2)}, &out, &errBuf); err == nil {
-		t.Fatal("expected simulated patch failure")
-	}
-	savedExt, _ := state.Load("https://e.example", "experiments", "42")
-	if _, hasPP := sync.PendingPublish(savedExt); hasPP {
-		t.Fatalf("confirmed MD->MD write after external 1->2 switch must not set pending_publish: %#v", savedExt)
+	if _, err := os.Stat(filepath.Join(docDir, "fig.png")); err == nil {
+		t.Fatal("pull must not download duplicate fig.png into docDir root when ../shared/fig.png matches SHA-256")
 	}
 }
 
-func TestHTMLPhase2SecondMachineOwnerAdoptionAndGuards(t *testing.T) {
-
+func TestHTMLPostPatchServerLossWarning(t *testing.T) {
 	setIsolatedHome(t)
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "secret.csv"), []byte("topsecret"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	docPath := setupHTMLDoc(t, dir, "---\nid: 70\nentity: experiments\nprofile: test\nformat: html\n---\n\nSecond machine body\n")
-	btHTML := "<p>`<img src=\"secret.csv\">`</p>"
-	hBT := sync.ShortHash(sync.BodySHA256(btHTML))
-
+	docPath := setupHTMLDoc(t, dir, "---\ntitle: Loss\n---\n\n<p id=\"intro\">Hello</p>\n")
 	api := newWriteFakeAPI()
-	api.entities["experiments/70"] = map[string]any{
-		"id":           json.Number("70"),
-		"title":        "Remote HTML",
-		"body":         btHTML,
-		"content_type": 1,
-		"userid":       json.Number("99"),
-		"team":         json.Number("7"),
+	api.patchTransform = func(doc map[string]any) map[string]any {
+		doc["body"] = "<p>Hello</p>\n"
+		return doc
 	}
-	cfg := testConfig()
-	var out, errBuf bytes.Buffer
-	var htmlErr sync.HtmlEntityError
-
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, ConfirmRemote: hBT, WorkDir: dir}, &out, &errBuf); !errors.As(err, &htmlErr) {
-		t.Fatalf("expected HtmlEntityError for non-owner adoption, got %v", err)
-	}
-
-	for _, badUID := range []any{nil, 0, -1, "", "0", "abc", true} {
-		api.entities["experiments/70"]["userid"] = badUID
-		api.me["userid"] = badUID
-		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: hBT, WorkDir: dir}, &out, &errBuf); !errors.As(err, &htmlErr) {
-			t.Fatalf("expected HtmlEntityError for invalid userid %#v, got %v", badUID, err)
-		}
-	}
-	api.me["userid"] = json.Number("1")
-	api.entities["experiments/70"]["userid"] = json.Number("1")
-
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, WorkDir: dir}, &out, &errBuf); !errors.As(err, &htmlErr) {
-		t.Fatalf("expected HtmlEntityError for owner without --confirm-remote, got %v", err)
-	}
-
-	preDoc := maps.Clone(api.entities["experiments/70"])
-	regetDoc := maps.Clone(preDoc)
-	regetDoc["userid"] = json.Number("99")
-	api.getQueue = []map[string]any{preDoc, regetDoc}
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: hBT, WorkDir: dir}, &out, &errBuf); !errors.As(err, &htmlErr) {
-		t.Fatalf("expected HtmlEntityError when ownership changed at pre-PATCH re-GET, got %v", err)
-	}
-	if len(api.patches) != 0 {
-		t.Fatalf("expected 0 PATCHes after ownership re-GET refusal, got %d", len(api.patches))
-	}
-
-	api.failVerifyOnce = true
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: hBT, WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected lost-response error on adoption PATCH")
-	}
-	savedAfterLost, _ := state.Load("https://e.example", "experiments", "70")
-	if sync.HasBase(savedAfterLost) {
-		t.Fatalf("lost adoption must not record a base: %#v", savedAfterLost)
-	}
-	if _, hasPP := sync.PendingPublish(savedAfterLost); hasPP {
-		t.Fatalf("lost adoption must not record pending_publish: %#v", savedAfterLost)
-	}
-	newBody := api.entities["experiments/70"]["body"].(string)
-	hNew := sync.ShortHash(sync.BodySHA256(newBody))
-
-	api.entities["experiments/70"]["userid"] = json.Number("99")
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: hNew, WorkDir: dir}, &out, &errBuf); !errors.As(err, &htmlErr) {
-		t.Fatalf("expected non-owner refusal after lost adoption, got %v", err)
-	}
-
-	api.entities["experiments/70"]["userid"] = json.Number("1")
-	withSecret := strings.Replace(mustRead(t, docPath), "Second machine body", "[s](secret.csv)", 1)
-	if err := os.WriteFile(docPath, []byte(withSecret), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	out.Reset()
-	errBuf.Reset()
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: hNew, WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("owner adoption failed: %v", err)
-	}
-	for _, name := range api.uploaded {
-		if name == "secret.csv" {
-			t.Fatal("secret.csv from pre-adoption remote HTML must not be uploaded")
-		}
-	}
-	if !strings.Contains(out.String(), "confirmed: https://e.example experiments/70 (html → html)") {
-		t.Errorf("adoption output missing instance/entity/mode confirmation: %q", out.String())
-	}
-	savedAdopted, _ := state.Load("https://e.example", "experiments", "70")
-	if !sync.IsRegisteredHTML(savedAdopted) {
-		t.Fatalf("expected registered HTML after adoption, got %#v", savedAdopted)
-	}
-}
-
-func TestHTMLPhase2MetadataOnlyPullPreservesCRLFBodiesAndUnionsTags(t *testing.T) {
-
-	setIsolatedHome(t)
-	dir := t.TempDir()
-	crlfBody := "Line one\r\nLine two with **bold**\r\n"
-	initialDoc := "---\r\nid: 81\r\nentity: experiments\r\nprofile: test\r\nformat: html\r\ntitle: Local Title\r\ncategory: Old Cat\r\ntags:\r\n- local\r\n---\r\n\r\n" + crlfBody
-	docPath := setupHTMLDoc(t, dir, initialDoc)
-	if err := state.Save("https://e.example", "experiments", "81", map[string]any{
-		"remote_base":  "<p>base html</p>",
-		"local_base":   "Line one\nLine two with **bold**\n",
-		"content_type": 1,
-		"meta_base":    map[string]any{"title": "Old Title", "category": "Old Cat"},
-		"remote_paths": []string{"secret.csv"},
-		"path":         docPath,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	api := newWriteFakeAPI()
-	remoteHTML := "<p>Web edited HTML</p>"
-	api.entities["experiments/81"] = map[string]any{
-		"id":             json.Number("81"),
-		"body":           remoteHTML,
-		"content_type":   1,
-		"title":          "Web Title",
-		"category_title": "Web Cat",
-		"status_title":   "Running",
-		"tags":           "web|shared",
-		"userid":         json.Number("1"),
-		"team":           json.Number("7"),
-	}
-	api.uploads["experiments/81"] = []map[string]any{
-		{"id": json.Number("300"), "real_name": "unused.bin", "long_name": "ab/300-unused.bin", "storage": 1},
-	}
-	cfg := testConfig()
-	var out, errBuf bytes.Buffer
-	res, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf)
-	if err != nil {
-		t.Fatalf("metadata-only pull failed: %v", err)
-	}
-	if res != "pulled metadata (html)" {
-		t.Errorf("pull summary = %q, want %q", res, "pulled metadata (html)")
-	}
-	for _, c := range api.calls {
-		if c == "uploads" {
-			t.Fatalf("metadata-only pull must not fetch uploads, calls=%v", api.calls)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(dir, "unused.bin")); err == nil {
-		t.Fatal("metadata-only pull must not download attachments")
-	}
-	rawAfter, err := os.ReadFile(docPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasSuffix(string(rawAfter), "\n\n"+crlfBody) {
-		t.Fatalf("metadata-only pull did not preserve exact CRLF body bytes:\ngot=%q", string(rawAfter))
-	}
-	docAfter, err := sync.ReadDocument(docPath, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if docAfter.Meta.Values["title"] != "Local Title" {
-		t.Errorf("local title edit lost: %#v", docAfter.Meta.Values["title"])
-	}
-	if docAfter.Meta.Values["category"] != "Web Cat" || docAfter.Meta.Values["status"] != "Running" {
-		t.Errorf("remote metadata not pulled: %#v", docAfter.Meta.Values)
-	}
-	if docAfter.Meta.Values["format"] != "html" {
-		t.Errorf("format: html lost: %#v", docAfter.Meta.Values["format"])
-	}
-	if !strings.Contains(errBuf.String(), "remote HTML body also changed") || !strings.Contains(errBuf.String(), sync.ShortHash(sync.BodySHA256(remoteHTML))) {
-		t.Errorf("expected remote body changed note with sha256 on stderr, got %q", errBuf.String())
-	}
-	savedAfter, _ := state.Load("https://e.example", "experiments", "81")
-	if savedAfter["remote_base"] != "<p>base html</p>" || sync.SavedContentType(savedAfter) != 1 {
-		t.Fatalf("metadata-only pull must preserve remote_base and content_type: %#v", savedAfter)
-	}
-
-	api.entities["experiments/81"]["category_title"] = "Next Cat"
-	api.onGet = func(_ string, _ int) {
-		_ = os.WriteFile(docPath, []byte(strings.Replace(string(rawAfter), "Line one", "Concurrent edit", 1)), 0o644)
-	}
-	if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err == nil || !strings.Contains(err.Error(), "local document changed") {
-		t.Fatalf("expected concurrent local edit refusal, got %v", err)
-	}
-	if !strings.Contains(mustRead(t, docPath), "Concurrent edit") {
-		t.Fatal("concurrent local edit was overwritten during metadata-only pull")
-	}
-}
-
-func TestHTMLStaleConfirmRemoteRejectedBeforeSideEffectsAndPendingStatusSteersToDiff(t *testing.T) {
-	setIsolatedHome(t)
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "newfig.png"), []byte("png-data"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	docPath := setupHTMLDoc(t, dir, "---\ntitle: S1\nformat: html\nread: team\n---\n\nInitial\n")
-	api := newWriteFakeAPI()
 	cfg := testConfig()
 	var out, errBuf bytes.Buffer
 	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("initial push: %v", err)
+		t.Fatalf("Push failed: %v", err)
 	}
-	api.entities["experiments/42"]["canread_base"] = 30
-	revertDoc := strings.Replace(mustRead(t, docPath), "format: html", "format: markdown", 1)
-	revertDoc = strings.Replace(revertDoc, "read: team", "read: owner", 1)
-	revertDoc = strings.Replace(revertDoc, "Initial", "![f](newfig.png)", 1)
-	if err := os.WriteFile(docPath, []byte(revertDoc), 0o644); err != nil {
-		t.Fatal(err)
+	if !strings.Contains(errBuf.String(), "server modified or stripped unsupported HTML") {
+		t.Fatalf("expected server-loss warning on stderr, got %q", errBuf.String())
 	}
-	patchesBefore := len(api.patches)
-	staleHash := "000000000000"
-	out.Reset()
-	errBuf.Reset()
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{DryRun: true, ConfirmRemote: staleHash, WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected dry-run with stale --confirm-remote on matching-base 1->2 revert to fail")
+	saved, _ := state.Load("https://e.example", "experiments", "42")
+	if saved["remote_base"] != "<p>Hello</p>\n" {
+		t.Fatalf("expected storedBody saved as remote_base, got %#v", saved["remote_base"])
 	}
-	if strings.Contains(out.String(), "confirmed:") {
-		t.Errorf("dry-run must not report confirmed for stale hash: %q", out.String())
-	}
-	if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{ConfirmRemote: staleHash, WorkDir: dir}, &out, &errBuf); err == nil {
-		t.Fatal("expected stale --confirm-remote on matching-base 1->2 revert to fail preflight")
-	}
-	if len(api.uploaded) != 0 || len(api.patches) != patchesBefore {
-		t.Fatalf("stale --confirm-remote must abort before uploads or permission narrowing: uploaded=%v patches=%d", api.uploaded, len(api.patches)-patchesBefore)
+}
+
+func TestHTMLLossyConflictNonResolvedMergePreservesCommentCaptionAndAttrs(t *testing.T) {
+	cases := []struct {
+		name            string
+		localBody       string
+		storedTransform func(string) string
+		webEdit         func(string) string
+		mustKeepLocal   string
+		mustKeepRemote  string
+		withFig         bool
+	}{
+		{
+			name:            "comment",
+			localBody:       "# Intro\n\n<!-- keep me -->\nfirst\n\ntail\n",
+			storedTransform: func(s string) string { return strings.Replace(s, "<!-- keep me -->\n", "", 1) },
+			webEdit:         func(s string) string { return strings.Replace(s, "<p>first</p>", "<p>second</p>", 1) },
+			mustKeepLocal:   "<!-- keep me -->",
+			mustKeepRemote:  "second",
+		},
+		{
+			name:            "img_alt_caption",
+			localBody:       "![My caption](fig.png) first\n",
+			storedTransform: func(s string) string { return strings.Replace(s, `alt="My caption"`, `alt=""`, 1) },
+			webEdit:         func(s string) string { return strings.Replace(s, " first</p>", " second</p>", 1) },
+			mustKeepLocal:   "![My caption](fig.png)",
+			mustKeepRemote:  "second",
+			withFig:         true,
+		},
+		{
+			name:            "stripped_style_attr",
+			localBody:       "<p style=\"padding:4px\">first</p>\n",
+			storedTransform: func(s string) string { return "<p>first</p>\n" },
+			webEdit:         func(s string) string { return "<p>second</p>\n" },
+			mustKeepLocal:   `<p style="padding:4px">first</p>`,
+			mustKeepRemote:  "second",
+		},
 	}
 
-	dir2 := t.TempDir()
-	doc2 := setupHTMLDoc(t, dir2, "---\ntitle: S4\n---\n\nStart\n")
-	api2 := newWriteFakeAPI()
-	if _, err := sync.Push(context.Background(), doc2, api2, cfg, sync.PushOptions{WorkDir: dir2}, &out, &errBuf); err != nil {
-		t.Fatalf("initial md push: %v", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setIsolatedHome(t)
+			dir := t.TempDir()
+			if tc.withFig {
+				if err := os.WriteFile(filepath.Join(dir, "fig.png"), []byte("fig-bytes"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			docPath := setupHTMLDoc(t, dir, "---\ntitle: LossyMerge\n---\n\n"+tc.localBody)
+			api := newWriteFakeAPI()
+			api.patchTransform = func(doc map[string]any) map[string]any {
+				if b, ok := doc["body"].(string); ok {
+					doc["body"] = tc.storedTransform(b)
+				}
+				return doc
+			}
+			cfg := testConfig()
+			var out, errBuf bytes.Buffer
+			if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+				t.Fatalf("Push failed: %v", err)
+			}
+			api.entities["experiments/42"]["body"] = tc.webEdit(api.entities["experiments/42"]["body"].(string))
+
+			out.Reset()
+			errBuf.Reset()
+			if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err == nil {
+				t.Fatal("expected Pull to raise lossy conflict")
+			}
+
+			out.Reset()
+			mergeErr := sync.Merge(context.Background(), docPath, cfg, "", false, &out)
+			if mergeErr == nil || !strings.Contains(mergeErr.Error(), "conflict(s) remain") {
+				t.Fatalf("expected non-resolved merge to emit conflict markers, got err=%v out=%q\ndoc:\n%s", mergeErr, out.String(), mustRead(t, docPath))
+			}
+			merged := mustRead(t, docPath)
+			for _, want := range []string{"<<<<<<< ", ">>>>>>> ", tc.mustKeepLocal, tc.mustKeepRemote} {
+				if !strings.Contains(merged, want) {
+					t.Errorf("merged document missing %q:\n%s", want, merged)
+				}
+			}
+		})
 	}
-	migDoc := strings.Replace(mustRead(t, doc2), "title: S4\n", "title: S4\nformat: html\n", 1)
-	if err := os.WriteFile(doc2, []byte(migDoc), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	api2.failVerifyOnce = true
-	if _, err := sync.Push(context.Background(), doc2, api2, cfg, sync.PushOptions{WorkDir: dir2}, &out, &errBuf); err == nil {
-		t.Fatal("expected lost-response error on 2->1 migration")
-	}
-	out.Reset()
-	errBuf.Reset()
-	if _, err := sync.Status(context.Background(), doc2, api2, cfg, "", &out, &errBuf); err != nil {
-		t.Fatalf("Status after lost-response 2->1 migration: %v", err)
-	}
-	if !strings.Contains(out.String(), `remote: changed (use "elport diff")`) || strings.Contains(out.String(), `use "elport pull"`) {
-		t.Fatalf("status after lost-response 2->1 migration must steer to diff, not pull:\n%s", out.String())
-	}
+}
+
+func TestSecurityIgnoredDocumentAddLinkBlockedAndStaleDocLinksNotUploaded(t *testing.T) {
+	t.Run("ignored_document_addlink_blocked", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, ".elportignore"), []byte("other.md\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "other.md"), []byte("---\nid: 99\nentity: experiments\nprofile: test\ntitle: Ignored\n---\n\nhidden\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := setupHTMLDoc(t, dir, "---\nid: 50\nentity: experiments\nprofile: test\ntitle: Host\n---\n")
+		api := newWriteFakeAPI()
+		api.entities["experiments/50"] = map[string]any{
+			"id":           json.Number("50"),
+			"title":        "Host",
+			"body":         `<p><a href="other.md">doc</a></p>` + "\n",
+			"content_type": 1,
+			"userid":       json.Number("1"),
+			"team":         json.Number("7"),
+		}
+		cfg := testConfig()
+		cfg.IgnoreLayers = append(cfg.IgnoreLayers, config.IgnoreLayer{Patterns: []string{"other.md"}})
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull failed: %v", err)
+		}
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("Push failed: %v", err)
+		}
+		if len(api.addedLinks) > 0 {
+			t.Fatalf("ignored remote-linked Document must NEVER trigger AddLink, got %v", api.addedLinks)
+		}
+	})
+
+	t.Run("stale_doc_links_never_upload_replaced_file", func(t *testing.T) {
+		setIsolatedHome(t)
+		root := t.TempDir()
+		docDir := filepath.Join(root, "exp1")
+		if err := os.MkdirAll(docDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, ".elport.toml"), []byte("default_profile = \"test\"\n[profiles.test]\nbase_url = \"https://e.example\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		otherPath := filepath.Join(docDir, "other.md")
+		if err := os.WriteFile(otherPath, []byte("---\nid: 99\nentity: experiments\nprofile: test\ntitle: Other\n---\n\noriginal\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := setupHTMLDoc(t, docDir, "---\ntitle: Main\n---\n\nSee [other](other.md).\n\nTail.\n")
+		api := newWriteFakeAPI()
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: root}, &out, &errBuf); err != nil {
+			t.Fatalf("initial Push failed: %v", err)
+		}
+
+		if err := os.WriteFile(otherPath, []byte("sensitive non-document content\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		api.entities["experiments/42"]["body"] = strings.Replace(api.entities["experiments/42"]["body"].(string), "See <a", "Updated see <a", 1)
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull failed: %v", err)
+		}
+		pulled := mustRead(t, docPath)
+		if strings.Contains(pulled, "(other.md)") {
+			t.Fatalf("stale doc_links must not relink plain text file other.md:\n%s", pulled)
+		}
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: root}, &out, &errBuf); err != nil {
+			t.Fatalf("Push after Pull failed: %v", err)
+		}
+		for _, name := range api.uploaded {
+			if name == "other.md" {
+				t.Fatal("stale doc_links caused other.md to be uploaded as an Attachment")
+			}
+		}
+	})
+}
+
+func TestPushPrePatchReGetForcePendingCreateAndNoBaseMetaSafety(t *testing.T) {
+	t.Run("body_only_force_push_refuses_concurrent_edit_and_lock", func(t *testing.T) {
+		for _, lockRace := range []bool{false, true} {
+			setIsolatedHome(t)
+			dir := t.TempDir()
+			docPath := setupHTMLDoc(t, dir, "---\ntitle: Race\n---\n\nInitial body.\n")
+			api := newWriteFakeAPI()
+			cfg := testConfig()
+			var out, errBuf bytes.Buffer
+			if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+				t.Fatalf("initial push: %v", err)
+			}
+			edited := strings.Replace(mustRead(t, docPath), "Initial body.", "Local body edit.", 1)
+			if err := os.WriteFile(docPath, []byte(edited), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			patchesBefore := len(api.patches)
+			gets := 0
+			api.onGet = func(entity string, eid int) {
+				gets++
+				if gets == 2 {
+					if lockRace {
+						api.entities["experiments/42"]["locked"] = 1
+					} else {
+						api.entities["experiments/42"]["body"] = "<p>Concurrent web edit.</p>\n"
+					}
+				}
+			}
+			_, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{Force: true, WorkDir: dir}, &out, &errBuf)
+			if err == nil {
+				t.Fatalf("expected --force push to refuse mid-push race (lockRace=%v)", lockRace)
+			}
+			if len(api.patches) != patchesBefore {
+				t.Fatalf("must not PATCH after mid-push race (lockRace=%v)", lockRace)
+			}
+		}
+	})
+
+	t.Run("pending_create_retry_detects_web_edit_after_patch_fail", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		docPath := setupHTMLDoc(t, dir, "---\ntitle: CreateRace\n---\n\nHello.\n")
+		api := newWriteFakeAPI()
+		api.failPatchOnce = true
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err == nil {
+			t.Fatal("expected initial push to fail at PATCH")
+		}
+		api.entities["experiments/42"]["body"] = "<p>Collaborator edit.</p>\n"
+		patchesBefore := len(api.patches)
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "remote changed") {
+			t.Fatalf("expected conflict on pending_create retry after collaborator edit, got %v", err)
+		}
+		if len(api.patches) != patchesBefore {
+			t.Fatal("must not overwrite collaborator edit on pending_create retry")
+		}
+		saved, _ := state.Load("https://e.example", "experiments", "42")
+		if saved["pending_create"] == true {
+			t.Fatalf("pending_create must be cleared after conflict, got %#v", saved)
+		}
+	})
+
+	t.Run("no_base_push_refuses_stale_local_metadata_overwrite", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		docPath := setupHTMLDoc(t, dir, "---\ntitle: Old Title\n---\n\nSame body.\n")
+		api := newWriteFakeAPI()
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("machine 1 push: %v", err)
+		}
+		api.entities["experiments/42"]["title"] = "Web Edited Title"
+		setIsolatedHome(t)
+		patchesBefore := len(api.patches)
+		_, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf)
+		if err == nil || !strings.Contains(err.Error(), "base unavailable") {
+			t.Fatalf("expected no-base push with stale title to refuse, got %v", err)
+		}
+		if len(api.patches) != patchesBefore {
+			t.Fatal("no-base push must not overwrite remote metadata without --force")
+		}
+	})
+}
+
+func TestPullUnchangedHTMLRestoresMissingAttachmentAndRefusesModeOnlyFlip(t *testing.T) {
+	t.Run("unchanged_html_pull_restores_deleted_attachment", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		figPath := filepath.Join(dir, "fig.png")
+		if err := os.WriteFile(figPath, []byte("fig-png-payload"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := setupHTMLDoc(t, dir, "---\ntitle: Restore\n---\n\nSee ![a](fig.png).\n")
+		api := newWriteFakeAPI()
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("Push failed: %v", err)
+		}
+		if err := os.Remove(figPath); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull failed: %v", err)
+		}
+		restored, err := os.ReadFile(figPath)
+		if err != nil {
+			t.Fatalf("expected deleted fig.png to be restored on unchanged HTML pull: %v", err)
+		}
+		if string(restored) != "fig-png-payload" {
+			t.Fatalf("restored fig.png content = %q, want %q", restored, "fig-png-payload")
+		}
+	})
+
+	t.Run("mode_only_remote_flip_refused_even_with_explicit_format", func(t *testing.T) {
+		for _, tc := range []struct {
+			format string
+			flipCT int
+		}{
+			{"markdown", 1},
+			{"html", 2},
+		} {
+			setIsolatedHome(t)
+			dir := t.TempDir()
+			docPath := setupHTMLDoc(t, dir, "---\ntitle: Flip\nformat: "+tc.format+"\n---\n\nHello **world**.\n")
+			api := newWriteFakeAPI()
+			cfg := testConfig()
+			var out, errBuf bytes.Buffer
+			if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+				t.Fatalf("Push (%s) failed: %v", tc.format, err)
+			}
+			before := mustRead(t, docPath)
+			api.entities["experiments/42"]["content_type"] = tc.flipCT
+			out.Reset()
+			errBuf.Reset()
+			_, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf)
+			if err == nil || !strings.Contains(err.Error(), "mode mismatch") {
+				t.Fatalf("expected mode mismatch error on mode-only remote flip (%s -> ct=%d), got %v", tc.format, tc.flipCT, err)
+			}
+			if mustRead(t, docPath) != before {
+				t.Fatalf("local Document must remain untouched on mode mismatch (%s)", tc.format)
+			}
+		}
+	})
+
+	t.Run("stale_doc_ref_in_preserved_block_retains_entity_url_and_never_uploads_replacement", func(t *testing.T) {
+		home := setIsolatedHome(t)
+		cfgDir := filepath.Join(home, ".config", "elport")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("default_profile = \"test\"\n\n[profiles.test]\nbase_url = \"https://e.example\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		otherPath := filepath.Join(dir, "other.md")
+		if err := os.WriteFile(otherPath, []byte("---\nid: 99\nentity: experiments\nprofile: test\n---\n\nother\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := setupHTMLDoc(t, dir, "---\ntitle: Main\n---\n\nSee [other](other.md) here.\n\nTail text.\n")
+		api := newWriteFakeAPI()
+		api.entities["experiments/99"] = map[string]any{"body": "<p>other</p>", "content_type": 1, "title": "Other"}
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("initial Push: %v", err)
+		}
+		if err := os.WriteFile(otherPath, []byte("plain replacement secret\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		curBody := fmt.Sprint(api.entities["experiments/42"]["body"])
+		api.entities["experiments/42"]["body"] = strings.Replace(curBody, "Tail text.", "Tail edited.", 1)
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull: %v", err)
+		}
+		pulled := mustRead(t, docPath)
+		if strings.Contains(pulled, "(other.md)") {
+			t.Fatalf("expected stale preserved doc link to revert to entity URL, got:\n%s", pulled)
+		}
+		if !strings.Contains(pulled, "experiments.php?mode=view&id=99") {
+			t.Fatalf("expected entity URL in preserved block, got:\n%s", pulled)
+		}
+		updated := strings.Replace(pulled, "Tail edited.", "Tail local.", 1)
+		if err := os.WriteFile(docPath, []byte(updated), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		api.attempted = nil
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("second Push: %v", err)
+		}
+		if len(api.attempted) != 0 {
+			t.Fatalf("replacement non-Document other.md must never be uploaded, attempted=%v", api.attempted)
+		}
+	})
+
+	t.Run("deleted_nested_fig_updates_preserved_block_to_placed_basename", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		figsDir := filepath.Join(dir, "figs")
+		if err := os.MkdirAll(figsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		nestedFig := filepath.Join(figsDir, "fig.png")
+		if err := os.WriteFile(nestedFig, []byte("nested-png-bytes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := setupHTMLDoc(t, dir, "---\ntitle: Nested\n---\n\n![chart](figs/fig.png)\n\nTail text.\n")
+		api := newWriteFakeAPI()
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("initial Push: %v", err)
+		}
+		if err := os.Remove(nestedFig); err != nil {
+			t.Fatal(err)
+		}
+		curBody := fmt.Sprint(api.entities["experiments/42"]["body"])
+		api.entities["experiments/42"]["body"] = strings.Replace(curBody, "Tail text.", "Tail edited.", 1)
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "fig.png")); err != nil {
+			t.Fatalf("expected fig.png downloaded into docDir: %v", err)
+		}
+		pulled := mustRead(t, docPath)
+		if strings.Contains(pulled, "figs/fig.png") || !strings.Contains(pulled, "![chart](fig.png)") {
+			t.Fatalf("expected preserved block to point to placed fig.png, got:\n%s", pulled)
+		}
+		updated := strings.Replace(pulled, "Tail edited.", "Tail local.", 1)
+		if err := os.WriteFile(docPath, []byte(updated), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		api.attempted = nil
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("second Push: %v", err)
+		}
+		finalBody := fmt.Sprint(api.entities["experiments/42"]["body"])
+		if !strings.Contains(finalBody, "app/download.php?") || strings.Contains(finalBody, "figs/fig.png") {
+			t.Fatalf("expected server attachment URL preserved on next push, got:\n%s", finalBody)
+		}
+	})
+
+	t.Run("multi_html_block_chunk_preserves_setext_heading_and_raw_paragraphs", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		docPath := setupHTMLDoc(t, dir, "---\ntitle: MultiBlock\n---\n\nHeading\n=======\n\n<p>first raw</p>\n<p>second raw</p>\n\nTail text.\n")
+		api := newWriteFakeAPI()
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("initial Push: %v", err)
+		}
+		curBody := fmt.Sprint(api.entities["experiments/42"]["body"])
+		api.entities["experiments/42"]["body"] = strings.Replace(curBody, "Tail text.", "Tail edited.", 1)
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull: %v", err)
+		}
+		pulled := mustRead(t, docPath)
+		if !strings.Contains(pulled, "Heading\n=======") || !strings.Contains(pulled, "<p>first raw</p>\n<p>second raw</p>") {
+			t.Fatalf("expected Setext heading and multi-paragraph raw HTML block preserved, got:\n%s", pulled)
+		}
+	})
+
+	t.Run("permission_narrowing_refuses_concurrent_lock_before_mutating_permissions", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		figPath := filepath.Join(dir, "new.png")
+		if err := os.WriteFile(figPath, []byte("new-bytes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := filepath.Join(dir, "report.md")
+		if err := os.WriteFile(docPath, []byte("---\nid: 42\nentity: experiments\nprofile: test\ntitle: NarrowLock\nread: owner\n---\n\n![](new.png)\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		api := newWriteFakeAPI()
+		api.entities["experiments/42"] = map[string]any{
+			"id":            42,
+			"title":         "NarrowLock",
+			"body":          "<p>old</p>",
+			"content_type":  1,
+			"userid":        json.Number("1"),
+			"team":          json.Number("7"),
+			"canread_base":  30,
+			"canwrite_base": 20,
+		}
+		cfg := testConfig()
+		if err := sync.SaveState("https://e.example", "experiments", 42, docPath, map[string]any{
+			"remote_base":  "<p>old</p>",
+			"local_base":   "old\n",
+			"content_type": 1,
+			"meta_base":    map[string]any{"title": "NarrowLock", "read": "team"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		gets := 0
+		api.onGet = func(entity string, eid int) {
+			gets++
+			if gets == 2 {
+				api.entities["experiments/42"]["locked"] = 1
+			}
+		}
+		var out, errBuf bytes.Buffer
+		_, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf)
+		if err == nil || !strings.Contains(err.Error(), "locked") {
+			t.Fatalf("expected locked refusal, got %v", err)
+		}
+		if len(api.patches) != 0 {
+			t.Fatalf("expected zero PATCH calls when locked before narrowing, got patches=%v", api.patches)
+		}
+		if gotRead := api.entities["experiments/42"]["canread_base"]; gotRead != 30 {
+			t.Fatalf("canread_base mutated despite lock refusal: got %v, want 30", gotRead)
+		}
+	})
+
+	t.Run("multiple_aliases_to_same_doc_all_repaired_when_target_replaced", func(t *testing.T) {
+		home := setIsolatedHome(t)
+		cfgDir := filepath.Join(home, ".config", "elport")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("default_profile = \"test\"\n\n[profiles.test]\nbase_url = \"https://e.example\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		otherPath := filepath.Join(dir, "other.md")
+		if err := os.WriteFile(otherPath, []byte("---\nid: 99\nentity: experiments\nprofile: test\n---\n\nother\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := setupHTMLDoc(t, dir, "---\ntitle: MultiAlias\n---\n\nSee [first](./other.md) and [second](other.md).\n\nTail text.\n")
+		api := newWriteFakeAPI()
+		api.entities["experiments/99"] = map[string]any{"body": "<p>other</p>", "content_type": 1, "title": "Other"}
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("initial Push: %v", err)
+		}
+		if err := os.WriteFile(otherPath, []byte("plain replacement secret\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		curBody := fmt.Sprint(api.entities["experiments/42"]["body"])
+		api.entities["experiments/42"]["body"] = strings.Replace(curBody, "Tail text.", "Tail edited.", 1)
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull: %v", err)
+		}
+		pulled := mustRead(t, docPath)
+		if strings.Contains(pulled, "other.md") {
+			t.Fatalf("expected both ./other.md and other.md aliases repaired to entity URL, got:\n%s", pulled)
+		}
+		updated := strings.Replace(pulled, "Tail edited.", "Tail local.", 1)
+		if err := os.WriteFile(docPath, []byte(updated), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		api.attempted = nil
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("second Push: %v", err)
+		}
+		if len(api.attempted) != 0 {
+			t.Fatalf("plain replacement other.md must never be uploaded, attempted=%v", api.attempted)
+		}
+	})
+
+	t.Run("root_relative_download_url_schedules_placement_for_deleted_nested_fig", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		figsDir := filepath.Join(dir, "figs")
+		if err := os.MkdirAll(figsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		nestedFig := filepath.Join(figsDir, "fig.png")
+		if err := os.WriteFile(nestedFig, []byte("root-rel-png"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := setupHTMLDoc(t, dir, "---\ntitle: RootRel\n---\n\n![chart](figs/fig.png)\n\nTail text.\n")
+		api := newWriteFakeAPI()
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("initial Push: %v", err)
+		}
+		if err := os.Remove(nestedFig); err != nil {
+			t.Fatal(err)
+		}
+		curBody := fmt.Sprint(api.entities["experiments/42"]["body"])
+		rootRelBody := strings.ReplaceAll(curBody, "https://e.example/app/download.php?", "/app/download.php?")
+		rootRelBody = strings.Replace(rootRelBody, "Tail text.", "Tail edited.", 1)
+		api.entities["experiments/42"]["body"] = rootRelBody
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "fig.png")); err != nil {
+			t.Fatalf("expected root-relative /app/download.php upload downloaded to docDir/fig.png: %v", err)
+		}
+		pulled := mustRead(t, docPath)
+		if !strings.Contains(pulled, "![chart](fig.png)") {
+			t.Fatalf("expected preserved block updated to placed fig.png, got:\n%s", pulled)
+		}
+	})
+
+	t.Run("retired_attachment_mapping_never_rewrites_remote_linked_path_to_local_file", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		figsDir := filepath.Join(dir, "figs")
+		if err := os.MkdirAll(figsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		nestedFig := filepath.Join(figsDir, "fig.png")
+		if err := os.WriteFile(nestedFig, []byte("original-fig"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := setupHTMLDoc(t, dir, "---\ntitle: RetiredMap\n---\n\n![chart](figs/fig.png)\n\nTail text.\n")
+		api := newWriteFakeAPI()
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("initial Push: %v", err)
+		}
+		if err := os.Remove(nestedFig); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "fig.png"), []byte("unrelated-secret-root-fig"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		api.entities["experiments/42"]["body"] = `<p><img src="figs/fig.png"></p><p>Tail text.</p>`
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("first Pull: %v", err)
+		}
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("second unchanged Pull: %v", err)
+		}
+		pulled := mustRead(t, docPath)
+		if !strings.Contains(pulled, "figs/fig.png") {
+			t.Fatalf("retired attachment mapping overwrote remote-linked figs/fig.png:\n%s", pulled)
+		}
+		updated := strings.Replace(pulled, "Tail text.", "Tail local.", 1)
+		if err := os.WriteFile(docPath, []byte(updated), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		api.attempted = nil
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("Push after pulls: %v", err)
+		}
+		if len(api.attempted) != 0 {
+			t.Fatalf("unrelated root fig.png must never be uploaded, attempted=%v", api.attempted)
+		}
+	})
+
+	t.Run("literal_backticks_around_html_anchor_do_not_hide_active_entity_target", func(t *testing.T) {
+		home := setIsolatedHome(t)
+		cfgDir := filepath.Join(home, ".config", "elport")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("default_profile = \"test\"\n\n[profiles.test]\nbase_url = \"https://e.example\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		otherPath := filepath.Join(dir, "other.md")
+		if err := os.WriteFile(otherPath, []byte("---\nid: 99\nentity: experiments\nprofile: test\n---\n\nother\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := setupHTMLDoc(t, dir, "---\ntitle: BacktickHTML\n---\n\n<p>&#96;<a href=\"other.md\">other</a>&#96;</p>\n\nTail text.\n")
+		api := newWriteFakeAPI()
+		api.entities["experiments/99"] = map[string]any{"body": "<p>other</p>", "content_type": 1, "title": "Other"}
+		api.patchTransform = func(doc map[string]any) map[string]any {
+			if b, ok := doc["body"].(string); ok {
+				doc["body"] = strings.ReplaceAll(b, "&#96;", "`")
+			}
+			return doc
+		}
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("initial Push: %v", err)
+		}
+		api.patchTransform = nil
+		if err := os.WriteFile(otherPath, []byte("plain replacement secret\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		curBody := fmt.Sprint(api.entities["experiments/42"]["body"])
+		api.entities["experiments/42"]["body"] = strings.Replace(curBody, "Tail text.", "Tail edited.", 1)
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull: %v", err)
+		}
+		pulled := mustRead(t, docPath)
+		if strings.Contains(pulled, "other.md") {
+			t.Fatalf("stale doc link inside literal backticks must be repaired to entity URL, got:\n%s", pulled)
+		}
+		updated := strings.Replace(pulled, "Tail edited.", "Tail local.", 1)
+		if err := os.WriteFile(docPath, []byte(updated), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		api.attempted = nil
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("second Push: %v", err)
+		}
+		if len(api.attempted) != 0 {
+			t.Fatalf("plain replacement other.md must never be uploaded, attempted=%v", api.attempted)
+		}
+	})
+
+	t.Run("active_attachment_keeps_server_url_when_basename_reserved_by_remote_linked_path", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		figsDir := filepath.Join(dir, "figs")
+		if err := os.MkdirAll(figsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		nestedFig := filepath.Join(figsDir, "fig.png")
+		if err := os.WriteFile(nestedFig, []byte("nested-fig-bytes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := setupHTMLDoc(t, dir, "---\ntitle: ReservedBase\n---\n\n![chart](figs/fig.png)\n\nTail text.\n")
+		api := newWriteFakeAPI()
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("initial Push: %v", err)
+		}
+		if err := os.Remove(nestedFig); err != nil {
+			t.Fatal(err)
+		}
+		curBody := fmt.Sprint(api.entities["experiments/42"]["body"])
+		api.entities["experiments/42"]["body"] = strings.Replace(curBody, "<p>Tail text.</p>", `<p><img src="fig.png"></p><p>Tail edited.</p>`, 1)
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull: %v", err)
+		}
+		pulled := mustRead(t, docPath)
+		if !strings.Contains(pulled, "![chart](https://e.example/app/download.php?") {
+			t.Fatalf("expected active attachment to keep server URL when fig.png is reserved, got:\n%s", pulled)
+		}
+		updated := strings.Replace(pulled, "Tail edited.", "Tail local.", 1)
+		if err := os.WriteFile(docPath, []byte(updated), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("second Push: %v", err)
+		}
+		finalBody := fmt.Sprint(api.entities["experiments/42"]["body"])
+		if !strings.Contains(finalBody, "app/download.php?") {
+			t.Fatalf("server attachment URL was lost on subsequent push:\n%s", finalBody)
+		}
+	})
+
+	t.Run("partial_invalid_alias_in_edited_paragraph_does_not_trigger_false_lossy_conflict", func(t *testing.T) {
+		home := setIsolatedHome(t)
+		cfgDir := filepath.Join(home, ".config", "elport")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("default_profile = \"test\"\n\n[profiles.test]\nbase_url = \"https://e.example\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		subDir := filepath.Join(dir, "sub")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		validDoc := filepath.Join(dir, "valid99.md")
+		staleDoc := filepath.Join(subDir, "stale99.md")
+		doc99 := []byte("---\nid: 99\nentity: experiments\nprofile: test\n---\n\nother\n")
+		if err := os.WriteFile(validDoc, doc99, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(staleDoc, doc99, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := setupHTMLDoc(t, dir, "---\ntitle: PartialStale\n---\n\nKeep [v](valid99.md).\n\nEdit [s](sub/stale99.md) here.\n")
+		api := newWriteFakeAPI()
+		api.entities["experiments/99"] = map[string]any{"body": "<p>other</p>", "content_type": 1, "title": "Other"}
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("initial Push: %v", err)
+		}
+		if err := os.Remove(staleDoc); err != nil {
+			t.Fatal(err)
+		}
+		curBody := fmt.Sprint(api.entities["experiments/42"]["body"])
+		api.entities["experiments/42"]["body"] = strings.Replace(curBody, " here.", " updated.", 1)
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("expected clean Pull without false lossy conflict, got: %v", err)
+		}
+		pulled := mustRead(t, docPath)
+		if !strings.Contains(pulled, "[v](valid99.md)") || !strings.Contains(pulled, "updated.") {
+			t.Fatalf("unexpected pulled body:\n%s", pulled)
+		}
+	})
+
+	t.Run("case_folded_remote_linked_path_reserves_attachment_basename_and_survives_later_edits", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		figsDir := filepath.Join(dir, "figs")
+		if err := os.MkdirAll(figsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		nestedFig := filepath.Join(figsDir, "fig.png")
+		if err := os.WriteFile(nestedFig, []byte("nested-fig-bytes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := setupHTMLDoc(t, dir, "---\ntitle: CaseFoldedReserve\n---\n\n![chart](figs/fig.png)\n\nTail text.\n")
+		api := newWriteFakeAPI()
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("initial Push: %v", err)
+		}
+		if err := os.Remove(nestedFig); err != nil {
+			t.Fatal(err)
+		}
+		curBody := fmt.Sprint(api.entities["experiments/42"]["body"])
+		api.entities["experiments/42"]["body"] = strings.Replace(curBody, "<p>Tail text.</p>", `<p><img src="Fig.png"> Tail edited.</p>`, 1)
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("first Pull: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "fig.png")); err == nil {
+			t.Fatalf("attachment fig.png must not be placed at path reserved by case-folded Remote-linked Fig.png")
+		}
+		pulled1 := mustRead(t, docPath)
+		if !strings.Contains(pulled1, "![chart](https://e.example/app/download.php?") || !strings.Contains(pulled1, "![](Fig.png)") {
+			t.Fatalf("expected server URL for attachment and bare Fig.png preserved, got:\n%s", pulled1)
+		}
+
+		api.entities["experiments/42"]["body"] = strings.Replace(
+			fmt.Sprint(api.entities["experiments/42"]["body"]),
+			`<p><img src="Fig.png"> Tail edited.</p>`,
+			`<p><img src="fig.png"> Tail edited twice.</p>`,
+			1,
+		)
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("subsequent Pull after editing bare reference paragraph failed: %v", err)
+		}
+		pulled2 := mustRead(t, docPath)
+		if !strings.Contains(pulled2, "![](fig.png) Tail edited twice.") {
+			t.Fatalf("unexpected body after editing bare reference paragraph:\n%s", pulled2)
+		}
+
+		api.entities["experiments/42"]["body"] = strings.Replace(
+			fmt.Sprint(api.entities["experiments/42"]["body"]),
+			"Tail edited twice.",
+			"Tail edited thrice.",
+			1,
+		)
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("third Pull after S8 pull raised false lossy conflict: %v", err)
+		}
+		pulled3 := mustRead(t, docPath)
+		if !strings.Contains(pulled3, "![](fig.png) Tail edited thrice.") {
+			t.Fatalf("unexpected body after third Pull:\n%s", pulled3)
+		}
+	})
+
+	t.Run("same_paragraph_bare_and_attachment_references_survive_unchanged_second_pull", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		rootFig := filepath.Join(dir, "fig.png")
+		if err := os.WriteFile(rootFig, []byte("root-fig-bytes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := setupHTMLDoc(t, dir, "---\ntitle: SamePara\n---\n\n![chart](fig.png)\n")
+		api := newWriteFakeAPI()
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("initial Push: %v", err)
+		}
+		pushedBody := fmt.Sprint(api.entities["experiments/42"]["body"])
+		api.entities["experiments/42"]["body"] = strings.Replace(pushedBody, "<p>", `<p><img src="fig.png"> `, 1)
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("first Pull: %v", err)
+		}
+		pulled1 := mustRead(t, docPath)
+		if !strings.Contains(pulled1, "![](fig.png)") || !strings.Contains(pulled1, "![chart](https://e.example/app/download.php?") {
+			t.Fatalf("expected both bare fig.png and server attachment URL after first Pull, got:\n%s", pulled1)
+		}
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("unchanged second Pull: %v", err)
+		}
+		pulled2 := mustRead(t, docPath)
+		if pulled2 != pulled1 {
+			t.Fatalf("unchanged second Pull mutated bare remote-linked reference:\nbefore:\n%s\nafter:\n%s", pulled1, pulled2)
+		}
+	})
+
+	t.Run("explicit_attachments_waiver_keeps_localized_basename_across_web_edits", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "fig.png"), []byte("waived-fig-bytes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := filepath.Join(dir, "report.md")
+		if err := os.WriteFile(docPath, []byte("---\nid: 42\nentity: experiments\nprofile: test\ntitle: Waiver\nattachments:\n  - fig.png\n---\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		api := newWriteFakeAPI()
+		api.patchTransform = func(doc map[string]any) map[string]any {
+			if b, ok := doc["body"].(string); ok {
+				doc["body"] = strings.ReplaceAll(b, `alt="Custom caption"`, `alt="fig.png"`)
+			}
+			return doc
+		}
+		api.entities["experiments/42"] = map[string]any{
+			"id":           42,
+			"title":        "Waiver",
+			"body":         `<p><img src="fig.png"></p><p>Tail text.</p>`,
+			"content_type": 1,
+		}
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("initial Pull: %v", err)
+		}
+		editedLocal := strings.Replace(mustRead(t, docPath), "![](fig.png)", "__Bold__ ![Custom caption](fig.png)", 1)
+		if err := os.WriteFile(docPath, []byte(editedLocal), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("Push with explicit attachments: %v", err)
+		}
+		pushed := fmt.Sprint(api.entities["experiments/42"]["body"])
+		if !strings.Contains(pushed, "app/download.php?") {
+			t.Fatalf("expected explicit attachments fig.png uploaded and linked, got:\n%s", pushed)
+		}
+		api.entities["experiments/42"]["body"] = strings.Replace(pushed, "Tail text.", "Tail edited.", 1)
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull after Web edit: %v", err)
+		}
+		pulled := mustRead(t, docPath)
+		if !strings.Contains(pulled, "__Bold__ ![Custom caption](fig.png)") || strings.Contains(pulled, "app/download.php?") {
+			t.Fatalf("expected explicit attachments waiver to preserve raw __Bold__ and custom alt, got:\n%s", pulled)
+		}
+	})
+
+	t.Run("deleted_attachment_restores_without_false_lossy_conflict_when_server_overwrote_alt_or_other_refs_broken", func(t *testing.T) {
+		home := setIsolatedHome(t)
+		cfgDir := filepath.Join(home, ".config", "elport")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("default_profile = \"test\"\n\n[profiles.test]\nbase_url = \"https://e.example\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		figPath := filepath.Join(dir, "fig.png")
+		dataPath := filepath.Join(dir, "data.csv")
+		escDocPath := filepath.Join(dir, "my_other.md")
+		if err := os.WriteFile(figPath, []byte("fig-bytes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dataPath, []byte("a,b\n1,2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(escDocPath, []byte("---\nid: 99\nentity: experiments\nprofile: test\n---\n\nother\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := setupHTMLDoc(t, dir, "---\ntitle: RestoreAlt\nattachments:\n  - data.csv\n---\n\n__Bold__ ![My custom chart](fig.png)\n\nSee [doc](my\\_other.md) here.\n")
+		api := newWriteFakeAPI()
+		api.entities["experiments/99"] = map[string]any{"body": "<p>other</p>", "content_type": 1, "title": "Other"}
+		api.patchTransform = func(doc map[string]any) map[string]any {
+			if b, ok := doc["body"].(string); ok {
+				doc["body"] = strings.ReplaceAll(b, `alt="My custom chart"`, `alt="fig.png"`)
+			}
+			return doc
+		}
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("initial Push: %v", err)
+		}
+		if err := os.Remove(figPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(dataPath); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("unchanged Pull after deleting fig.png and data.csv failed: %v", err)
+		}
+		if _, err := os.Stat(figPath); err != nil {
+			t.Fatalf("expected fig.png restored: %v", err)
+		}
+		if !strings.Contains(mustRead(t, docPath), "__Bold__ ![My custom chart](fig.png)") {
+			t.Fatalf("expected raw formatting and custom alt preserved, got:\n%s", mustRead(t, docPath))
+		}
+
+		curBody := fmt.Sprint(api.entities["experiments/42"]["body"])
+		api.entities["experiments/42"]["body"] = strings.Replace(curBody, " here.", " updated. <!-- inline -->", 1)
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull after Web edit to escaped doc link paragraph failed: %v", err)
+		}
+		pulled2 := mustRead(t, docPath)
+		if !strings.Contains(pulled2, "(my\\_other.md)") || !strings.Contains(pulled2, "updated.") {
+			t.Fatalf("expected backslash-escaped doc link preserved and inline comment handled, got:\n%s", pulled2)
+		}
+	})
+
+	t.Run("merge_resolved_after_editing_sidecar_keeps_bases_consistent_and_pushes_edit", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		docPath := setupHTMLDoc(t, dir, "---\ntitle: MergeSidecar\n---\n\nFirst.\n\nMid.\n")
+		api := newWriteFakeAPI()
+		cfg := testConfig()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("initial Push: %v", err)
+		}
+		if err := os.WriteFile(docPath, []byte(strings.Replace(mustRead(t, docPath), "First.", "First local.", 1)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		api.entities["experiments/42"]["body"] = "<p>First remote.</p><p>Mid.</p>"
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err == nil {
+			t.Fatalf("expected conflict on Pull")
+		}
+		sidecar := sync.SidecarPath(docPath)
+		editedSidecar := strings.Replace(mustRead(t, sidecar), "Mid.", "Mid SIDE.", 1)
+		if err := os.WriteFile(sidecar, []byte(editedSidecar), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(docPath, []byte(editedSidecar), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		if err := sync.Merge(context.Background(), docPath, cfg, "", true, &out); err != nil {
+			t.Fatalf("Merge --resolved: %v", err)
+		}
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, cfg, "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull after Merge --resolved: %v", err)
+		}
+		if !strings.Contains(mustRead(t, docPath), "Mid SIDE.") {
+			t.Fatalf("local edit after Merge --resolved was silently reverted:\n%s", mustRead(t, docPath))
+		}
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Push(context.Background(), docPath, api, cfg, sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("Push after Merge --resolved: %v", err)
+		}
+		if !strings.Contains(fmt.Sprint(api.entities["experiments/42"]["body"]), "Mid SIDE.") {
+			t.Fatalf("Push after Merge --resolved failed to send edited body:\n%v", api.entities["experiments/42"]["body"])
+		}
+	})
 }
