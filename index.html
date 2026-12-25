@@ -152,14 +152,17 @@ const CUR='<span class="cur"></span>',PS='<span class="a">❯</span> ';
 
 const hint=()=>L('試しに elport list','Try typing: elport list');
 
-// one player per window: restarting cancels the running script
-const players=[];
+// one window plays at a time: the first unfinished one on screen, or the one just restarted; the rest hold
+const players=[];let picked;
+const turn=()=>{const on=players.filter(p=>p.visible&&!p.done);return on.includes(picked)?picked:on[0]};
 function player(el,script){
   let run=0;
-  const p={seen:false,async start(){const id=++run,sleep=async ms=>{if(!calm)await wait(ms);if(id!==run)throw STOP};
-    try{await script(sleep)}catch(e){if(e!==STOP)throw e}}};
-  $('.ctl',el).onclick=p.start;players.push(p);
-  new IntersectionObserver((es,o)=>{if(es[0].isIntersecting){o.disconnect();p.seen=true;p.start()}},{threshold:.3}).observe($('.win',el));
+  const p={async start(){const id=++run;p.done=false;
+    const sleep=async ms=>{if(calm)return;await wait(ms);while(id===run&&turn()!==p)await wait(100);if(id!==run)throw STOP};
+    try{await script(sleep);p.done=true}catch(e){if(e!==STOP)throw e}}};
+  players.push(p);$('.ctl',el).onclick=()=>{picked=p;p.start()};
+  new IntersectionObserver(es=>p.visible=es.at(-1).intersectionRatio>=.45,{threshold:.45}).observe($('.win',el));
+  p.start();
 }
 
 // a terminal: prompt, human typing, program output
@@ -220,25 +223,7 @@ player(el,async sleep=>{
 });
 }
 
-/* 2. two people, one entity */
-{
-const el=$('#merge'),[a,b]=all('.scr',el),tail=lines(R.merged).slice(-7);
-player(el,async sleep=>{
-  a.replaceChildren();b.replaceChildren();const A=term(a,sleep,'aoi'),B=term(b,sleep,'ren');A.prompt();B.prompt();await sleep(600);
-  await B.run('elport clone 1',R.clone);
-  await B.run('printf "\\nReplicated on 2 plates.\\n" >> report.md','');
-  await A.run('sed -i "" "s/RNP/RNP (n = 3)/" report.md','');
-  await B.run('elport push',R['peer push'],700);
-  await A.run('elport push',R.conflict,700);await sleep(700);
-  await A.run('elport merge',R.merge,300);
-  await A.type('tail -n 7 report.md');await A.enter();
-  for(const l of tail){A.add(esc(l).replace(/\(n = 3\)|Replicated on 2 plates\./,'<span class="hl">$&</span>'));await sleep(40)}
-  A.prompt();await sleep(1100);
-  await A.run('elport push',R.push3,700);
-});
-}
-
-/* 3. a coding agent */
+/* 2. a coding agent */
 {
 const el=$('#write'),scr=$('.scr',el),ask=$('.ask',el);
 player(el,async sleep=>{
@@ -260,7 +245,7 @@ player(el,async sleep=>{
 });
 }
 
-/* 4. a chat client over MCP */
+/* 3. a chat client over MCP */
 {
 const el=$('#read'),chat=$('.chat',el),f=$('.field div',el);
 player(el,async sleep=>{
@@ -275,7 +260,25 @@ player(el,async sleep=>{
 });
 }
 
-$('#lang').onclick=()=>{root.lang=root.lang==='ja'?'en':'ja';const i=$('.term input');if(i?.placeholder.trim())i.placeholder='  '+hint();players.forEach((p,i)=>i>1&&p.seen&&p.start())};
+/* 4. two people, one entity */
+{
+const el=$('#merge'),[a,b]=all('.scr',el),tail=lines(R.merged).slice(-7);
+player(el,async sleep=>{
+  a.replaceChildren();b.replaceChildren();const A=term(a,sleep,'aoi'),B=term(b,sleep,'ren');A.prompt();B.prompt();await sleep(600);
+  await B.run('elport clone 1',R.clone);
+  await B.run('printf "\\nReplicated on 2 plates.\\n" >> report.md','');
+  await A.run('sed -i "" "s/RNP/RNP (n = 3)/" report.md','');
+  await B.run('elport push',R['peer push'],700);
+  await A.run('elport push',R.conflict,700);await sleep(700);
+  await A.run('elport merge',R.merge,300);
+  await A.type('tail -n 7 report.md');await A.enter();
+  for(const l of tail){A.add(esc(l).replace(/\(n = 3\)|Replicated on 2 plates\./,'<span class="hl">$&</span>'));await sleep(40)}
+  A.prompt();await sleep(1100);
+  await A.run('elport push',R.push3,700);
+});
+}
+
+$('#lang').onclick=()=>{root.lang=root.lang==='ja'?'en':'ja';const i=$('.term input');if(i?.placeholder.trim())i.placeholder='  '+hint();players.slice(1,3).forEach(p=>p.start())};
 for(const b of all('.os button'))b.onclick=()=>{all('.os button').forEach(x=>x.setAttribute('aria-pressed',x===b));$('#install').textContent=b.dataset.c};
 const os=navigator.userAgent.match(/Windows|Linux/);if(os)all('.os button').find(b=>b.textContent===os[0]).click();
 for(const b of all('.copy'))b.onclick=async()=>{await navigator.clipboard.writeText(b.previousElementSibling.textContent);const h=b.innerHTML;b.textContent='✓';setTimeout(()=>b.innerHTML=h,1200)};
