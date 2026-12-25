@@ -156,10 +156,10 @@ const hint=()=>L('試しに elport list','Try typing: elport list');
 // one window plays at a time: the first unfinished one on screen, or the one just restarted; the rest hold
 const players=[];let picked;
 const turn=()=>{const on=players.filter(p=>p.visible&&!p.done);return on.includes(picked)?picked:on[0]};
-function player(el,script){
+function player(el,script,pace=1){
   let run=0;
   const p={async start(){const id=++run;p.done=false;
-    const sleep=async ms=>{if(calm)return;await wait(ms);while(id===run&&turn()!==p)await wait(100);if(id!==run)throw STOP};
+    const sleep=async ms=>{if(calm)return;await wait(ms*pace);while(id===run&&turn()!==p)await wait(100);if(id!==run)throw STOP};
     try{await script(sleep);p.done=true}catch(e){if(e!==STOP)throw e}}};
   players.push(p);$('.ctl',el).onclick=()=>{picked=p;p.start()};
   new IntersectionObserver(es=>p.visible=es.at(-1).intersectionRatio>=.45,{threshold:.45}).observe($('.win',el));
@@ -243,7 +243,7 @@ player(el,async sleep=>{
   await step('Bash(elport push)',R.push,'Pushing');
   await think('Finishing',6);
   const d=T.add('⏺ <span></span>').children[0];for(const c of L('eLabFTW に記録しました。編集効率は 200 nM 以上になると約 80% で頭打ちです。','Recorded in eLabFTW. Editing plateaus near 80% above 200 nM.')){d.textContent+=c;T.down();await sleep(22)}
-});
+},.45);
 }
 
 /* 3. a chat client over MCP */
@@ -258,7 +258,7 @@ player(el,async sleep=>{
   for(const t of ['list_entities  CRISPR','view_entity  experiments/1','get_attachment  fig1.png','get_attachment  raw.csv']){add('tool',t);await sleep(620)}
   const i=new Image(840,607);i.src='fig1.webp';i.alt=L('RNP 濃度と編集効率のグラフ','Edited cells against RNP dose');chat.append(i);chat.scrollTop=1e9;await sleep(700);
   const p=add('');for(const c of L('200\u00a0nM で 78%、400\u00a0nM でも 80% です。ほぼ頭打ちなので、200\u00a0nM で十分です。','200 nM gives 78% and 400 nM only 80%. It has levelled off, so 200 nM is enough.')){p.textContent+=c;chat.scrollTop=1e9;await sleep(24)}
-});
+},.45);
 }
 
 /* 4. two people, one entity */
