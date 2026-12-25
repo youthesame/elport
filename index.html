@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="ja">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
 <title>elport</title>
-<meta name="description" content="Markdown で書いて、eLabFTW へ push。研究者と AI エージェントのための CLI。 / Write Markdown, push to eLabFTW. A CLI for researchers and AI agents.">
+<meta name="description" content="Write Markdown, push to eLabFTW. A CLI for researchers and AI agents. / Markdown で書いて、eLabFTW へ push。研究者と AI エージェントのための CLI。">
 <meta property="og:title" content="elport">
-<meta property="og:description" content="Markdown で書いて、eLabFTW へ push。研究者と AI エージェントのための CLI。 / Write Markdown, push to eLabFTW. A CLI for researchers and AI agents.">
+<meta property="og:description" content="Write Markdown, push to eLabFTW. A CLI for researchers and AI agents. / Markdown で書いて、eLabFTW へ push。研究者と AI エージェントのための CLI。">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://youthesame.github.io/elport/">
 <meta property="og:image" content="https://youthesame.github.io/elport/og.jpg">
@@ -149,7 +149,8 @@ const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&qu
 const ansi=s=>esc(s).replace(/\x1b\[(\d+)m/g,(_,n)=>n==='0'?'</span>':`<span class="c${n}">`);
 const lines=s=>s.replace(/\n$/,'').split('\n');
 const CUR='<span class="cur"></span>',PS='<span class="a">❯</span> ';
-if(!navigator.language.startsWith('ja'))root.lang='en';
+
+const hint=()=>L('試しに elport list','Try typing: elport list');
 
 // one player per window: restarting cancels the running script
 const players=[];
@@ -199,7 +200,7 @@ const answer=c=>{c=c.trim().replace(/["']/g,'');if(!c)return;hist.push(c);if(c==
   const o=known[c]??(c.startsWith('elport ')?L('このターミナルは録画デモです。試せるコマンド: ','This terminal replays recordings. Try: ')+'elport status, view 1, diff, list, whoami, help agents':`zsh: command not found: ${c.split(' ')[0]}`);
   if(o)lines(o).forEach(l=>T.add(ansi(l)))};
 const enter=me=>{const v=me.value;me.replaceWith(v);answer(v);shell()};
-const shell=()=>{const me=live=$('input',T.add(T.ps+`<input placeholder="  ${hist.length?'':L('試しに elport list','Try typing: elport list')}" autocapitalize="off" autocomplete="off" spellcheck="false" aria-label="elport">`));let n=hist.length;
+const shell=()=>{const me=live=$('input',T.add(T.ps+`<input placeholder="  ${hist.length?'':hint()}" autocapitalize="off" autocomplete="off" spellcheck="false" aria-label="elport">`));let n=hist.length;
   me.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){enter(me);live.focus({preventScroll:true})}
     else if(e.key==='ArrowUp'||e.key==='ArrowDown'){e.preventDefault();n=Math.max(0,Math.min(hist.length,n+(e.key==='ArrowUp'?-1:1)));me.value=hist[n]??''}}};
 scr.onclick=()=>{if(live&&!String(getSelection()))live.focus({preventScroll:true})};
@@ -274,7 +275,7 @@ player(el,async sleep=>{
 });
 }
 
-$('#lang').onclick=()=>{root.lang=root.lang==='ja'?'en':'ja';players.forEach((p,i)=>i>1&&p.seen&&p.start())};
+$('#lang').onclick=()=>{root.lang=root.lang==='ja'?'en':'ja';const i=$('.term input');if(i?.placeholder.trim())i.placeholder='  '+hint();players.forEach((p,i)=>i>1&&p.seen&&p.start())};
 for(const b of all('.os button'))b.onclick=()=>{all('.os button').forEach(x=>x.setAttribute('aria-pressed',x===b));$('#install').textContent=b.dataset.c};
 const os=navigator.userAgent.match(/Windows|Linux/);if(os)all('.os button').find(b=>b.textContent===os[0]).click();
 for(const b of all('.copy'))b.onclick=async()=>{await navigator.clipboard.writeText(b.previousElementSibling.textContent);const h=b.innerHTML;b.textContent='✓';setTimeout(()=>b.innerHTML=h,1200)};
