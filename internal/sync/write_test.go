@@ -1958,3 +1958,304 @@ func TestStatusReportsMetadataTagsAndFormatSwitchWithoutCatalogCalls(t *testing.
 		}
 	})
 }
+
+func TestDateFrontmatterSync(t *testing.T) {
+	t.Run("initial_push_sets_date_for_experiments_and_items", func(t *testing.T) {
+		for _, entity := range []string{"experiments", "items"} {
+			t.Run(entity, func(t *testing.T) {
+				setIsolatedHome(t)
+				dir := t.TempDir()
+				docPath := filepath.Join(dir, "report.md")
+				content := fmt.Sprintf("---\nentity: %s\ntitle: Dated\ndate: 2026-08-15\n---\n\nbody\n", entity)
+				if err := os.WriteFile(docPath, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				api := newWriteFakeAPI()
+				var out, errBuf bytes.Buffer
+				if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{DryRun: true, WorkDir: dir}, &out, &errBuf); err != nil {
+					t.Fatalf("dry-run Push failed: %v", err)
+				}
+				if !strings.Contains(out.String(), "date: 2026-08-15\n") {
+					t.Fatalf("dry-run Push missing date line:\n%s", out.String())
+				}
+
+				out.Reset()
+				errBuf.Reset()
+				if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+					t.Fatalf("initial Push failed: %v", err)
+				}
+				if !strings.Contains(out.String(), "  date: 2026-08-15\n") {
+					t.Fatalf("live Push stdout missing date line:\n%s", out.String())
+				}
+				if len(api.patches) != 1 || api.patches[0]["date"] != "2026-08-15" {
+					t.Fatalf("expected initial PATCH with date=2026-08-15, got %+v", api.patches)
+				}
+				if got := api.entities[entity+"/42"]["date"]; got != "2026-08-15" {
+					t.Fatalf("remote date = %v, want 2026-08-15", got)
+				}
+
+				saved, err := state.Load("https://e.example", entity, "42")
+				if err != nil {
+					t.Fatal(err)
+				}
+				mb, _ := saved["meta_base"].(map[string]any)
+				if mb["date"] != "2026-08-15" {
+					t.Fatalf("meta_base[date] = %v, want 2026-08-15", mb["date"])
+				}
+
+				out.Reset()
+				errBuf.Reset()
+				if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+					t.Fatalf("repeat Push failed: %v", err)
+				}
+				if len(api.patches) != 1 {
+					t.Fatalf("repeat Push with unchanged date sent unexpected PATCH: %+v", api.patches)
+				}
+				if strings.Contains(out.String(), "  date:") {
+					t.Fatalf("repeat Push should not print date line when unchanged:\n%s", out.String())
+				}
+			})
+		}
+	})
+
+	t.Run("pull_omits_date_when_absent_and_three_way_merges_when_present", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+
+		noDatePath := filepath.Join(dir, "nodate.md")
+		if err := os.WriteFile(noDatePath, []byte("---\nid: 61\nentity: experiments\nprofile: test\ntitle: NoDate\n---\n\nold\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.Save("https://e.example", "experiments", "61", map[string]any{
+			"remote_base":  "old\n",
+			"local_base":   "old\n",
+			"meta_base":    map[string]any{"title": "NoDate"},
+			"content_type": 2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		api := newWriteFakeAPI()
+		api.entities["experiments/61"] = map[string]any{
+			"id":           61,
+			"title":        "NoDate",
+			"date":         "2026-08-15",
+			"body":         "new remote\n",
+			"content_type": 2,
+		}
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Pull(context.Background(), noDatePath, api, testConfig(), "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull failed: %v", err)
+		}
+		doc, err := sync.ReadDocument(noDatePath, testConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if doc.Meta.Has("date") {
+			t.Fatalf("Pull must never inject date into document without date:, got %#v", doc.Meta.Values)
+		}
+		saved, _ := state.Load("https://e.example", "experiments", "61")
+		if mb, _ := saved["meta_base"].(map[string]any); mb["date"] != nil {
+			t.Fatalf("meta_base must not record date when document omitted date:, got %#v", mb)
+		}
+
+		withDatePath := filepath.Join(dir, "withdate.md")
+		if err := os.WriteFile(withDatePath, []byte("---\nid: 62\nentity: experiments\nprofile: test\ntitle: WithDate\ndate: 2026-08-15\n---\n\nbody\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.Save("https://e.example", "experiments", "62", map[string]any{
+			"remote_base":  "body\n",
+			"local_base":   "body\n",
+			"meta_base":    map[string]any{"title": "WithDate", "date": "2026-08-15"},
+			"content_type": 2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		api.entities["experiments/62"] = map[string]any{
+			"id":           62,
+			"title":        "WithDate",
+			"date":         "2026-09-01",
+			"body":         "body\n",
+			"content_type": 2,
+		}
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), withDatePath, api, testConfig(), "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull with date failed: %v", err)
+		}
+		doc, err = sync.ReadDocument(withDatePath, testConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if doc.Meta.Values["date"] != "2026-09-01" {
+			t.Fatalf("Pull did not update unedited local date: got %#v, want 2026-09-01", doc.Meta.Values["date"])
+		}
+
+		if err := os.WriteFile(withDatePath, []byte("---\nid: 62\nentity: experiments\nprofile: test\ntitle: WithDate\ndate: 2026-08-20\n---\n\nbody\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		api.entities["experiments/62"]["date"] = "2026-10-10"
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), withDatePath, api, testConfig(), "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull with locally edited date failed: %v", err)
+		}
+		doc, err = sync.ReadDocument(withDatePath, testConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if doc.Meta.Values["date"] != "2026-08-20" {
+			t.Fatalf("Pull overwrote locally edited date: got %#v, want 2026-08-20", doc.Meta.Values["date"])
+		}
+	})
+
+	t.Run("opt_out_web_edit_pull_readd_original_date_pushes", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		docPath := filepath.Join(dir, "report.md")
+		if err := os.WriteFile(docPath, []byte("---\nid: 63\nentity: experiments\nprofile: test\ntitle: OptOut\n---\n\nbody\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.Save("https://e.example", "experiments", "63", map[string]any{
+			"remote_base":  "body\n",
+			"local_base":   "body\n",
+			"meta_base":    map[string]any{"title": "OptOut", "date": "2026-08-15"},
+			"content_type": 2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		api := newWriteFakeAPI()
+		api.entities["experiments/63"] = map[string]any{
+			"id":           63,
+			"title":        "OptOut",
+			"date":         "2026-09-01",
+			"body":         "body\n",
+			"content_type": 2,
+		}
+
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Pull(context.Background(), docPath, api, testConfig(), "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull after opt-out failed: %v", err)
+		}
+		doc, err := sync.ReadDocument(docPath, testConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if doc.Meta.Has("date") {
+			t.Fatalf("Pull must not re-add deleted date: %#v", doc.Meta.Values)
+		}
+		saved, _ := state.Load("https://e.example", "experiments", "63")
+		if mb, _ := saved["meta_base"].(map[string]any); mb["date"] != nil {
+			t.Fatalf("Pull after opt-out must clear meta_base[date], got %#v", mb)
+		}
+
+		if err := os.WriteFile(docPath, []byte("---\nid: 63\nentity: experiments\nprofile: test\ntitle: OptOut\ndate: 2026-08-15\n---\n\nbody\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		errBuf.Reset()
+		summary, err := sync.Status(context.Background(), docPath, api, testConfig(), "", &out, &errBuf)
+		if err != nil {
+			t.Fatalf("Status after re-adding original date failed: %v", err)
+		}
+		if !strings.Contains(out.String(), "metadata: date\n") || !strings.Contains(summary, "metadata differs") {
+			t.Fatalf("Status should report date diff after re-adding original date: summary=%q stdout=%q", summary, out.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{DryRun: true, WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("dry-run Push failed: %v", err)
+		}
+		if !strings.Contains(out.String(), "date: 2026-08-15\n") {
+			t.Fatalf("dry-run Push missing date line:\n%s", out.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("Push after re-adding original date failed: %v", err)
+		}
+		if len(api.patches) != 1 || api.patches[0]["date"] != "2026-08-15" {
+			t.Fatalf("Push must send re-added original date, got patches=%+v", api.patches)
+		}
+		if !strings.Contains(out.String(), "  date: 2026-08-15\n") {
+			t.Fatalf("live Push stdout missing date line:\n%s", out.String())
+		}
+	})
+
+	t.Run("second_machine_no_base_refuses_when_date_differs", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		docPath := filepath.Join(dir, "report.md")
+		if err := os.WriteFile(docPath, []byte("---\nid: 64\nentity: experiments\nprofile: test\ntitle: Same\ndate: 2026-08-15\n---\n\nsame body\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		api := newWriteFakeAPI()
+		api.entities["experiments/64"] = map[string]any{
+			"id":           64,
+			"title":        "Same",
+			"date":         "2026-09-01",
+			"body":         "same body\n",
+			"content_type": 2,
+		}
+
+		var out, errBuf bytes.Buffer
+		_, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{WorkDir: dir}, &out, &errBuf)
+		if err == nil || !strings.Contains(err.Error(), "base unavailable on this machine") {
+			t.Fatalf("second machine Push must refuse when date differs without base, got: %v", err)
+		}
+		if len(api.patches) != 0 {
+			t.Fatalf("refused Push must not PATCH remote: %+v", api.patches)
+		}
+
+		api.entities["experiments/64"]["date"] = "2026-08-15"
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{DryRun: true, WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("dry-run Push on matching date failed: %v", err)
+		}
+		if strings.Contains(out.String(), "date:") {
+			t.Fatalf("dry-run Push should not print date when it already matches remote:\n%s", out.String())
+		}
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("second machine Push should adopt when date matches remote: %v", err)
+		}
+		if len(api.patches) != 0 {
+			t.Fatalf("adopted Push with matching date must not PATCH: %+v", api.patches)
+		}
+	})
+
+	t.Run("status_offline_reports_edited_date", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		docPath := filepath.Join(dir, "report.md")
+		if err := os.WriteFile(docPath, []byte("---\nid: 65\nentity: experiments\nprofile: test\ntitle: Same\ndate: 2026-08-20\n---\n\nsame\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.Save("https://e.example", "experiments", "65", map[string]any{
+			"remote_base":  "same\n",
+			"local_base":   "same\n",
+			"meta_base":    map[string]any{"title": "Same", "date": "2026-08-15"},
+			"content_type": 2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		api := newWriteFakeAPI()
+		api.getErr = client.ConnectionError{Root: "https://e.example", Err: errors.New("offline")}
+
+		var out, errBuf bytes.Buffer
+		summary, err := sync.Status(context.Background(), docPath, api, testConfig(), "", &out, &errBuf)
+		if err != nil {
+			t.Fatalf("offline Status failed: %v", err)
+		}
+		if summary != "remote unavailable (offline?)" {
+			t.Fatalf("summary = %q, want remote unavailable (offline?)", summary)
+		}
+		if !strings.Contains(out.String(), "metadata: date\n") {
+			t.Fatalf("offline Status missing metadata: date:\n%s", out.String())
+		}
+	})
+}

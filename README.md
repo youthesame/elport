@@ -117,6 +117,7 @@ On `push`, elport uploads every referenced local file and rewrites paths to eLab
 | `entity` | `experiments` \| `items` | Defaults to `experiments`. |
 | `format` | `html` \| `markdown` | Optional; new entities default to `html`, existing entities follow the server mode. |
 | `title` | String | Defaults to the file name on creation. |
+| `date` | `YYYY-MM-DD` | Opt-in: synced on both `experiments` and `items` only when written in front matter; omitted by default on `new`, `clone`, and `pull`. |
 | `tags` | List (or single value) | Add-only; `pull` merges the union of local and remote tags (remove in the Web UI). |
 | `category` | ID or existing name | elport never creates a new category. |
 | `status` | ID or existing name | elport never creates a new status. |

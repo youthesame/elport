@@ -12,6 +12,7 @@ id: 42                        # assigned by new or the first push; never write i
 entity: experiments           # experiments | items (default experiments)
 format: html                  # html | markdown; new defaults to html, existing follows server
 title: "experiment title"     # defaults to the file name on creation
+date: 2026-08-15              # YYYY-MM-DD, opt-in (synced on experiments and items only when written; omitted by default on new, clone, and pull)
 tags: [CRISPR, PCR]           # add-only; remove tags in the Web UI
 category: Molecular Biology   # ID or existing name; elport never creates one
 status: Running               # ID or existing name; elport never creates one
@@ -23,8 +24,9 @@ attachments: [data/raw.csv]   # files to upload without a link in the body
 ```
 
 push sends a key only when you edited it since the last push or pull, so a key you left alone, or removed,
-keeps the remote value. pull writes `title`, `category`, `status`, `read`, and `write` back from the server, but
-keeps a key you edited and have not pushed.
+keeps the remote value. pull writes `title`, `category`, `status`, `read`, and `write` back from the server, and
+updates `date` only when `date:` is already present in front matter, while keeping any key you edited and have not
+pushed.
 `tags` merge as a union of local and remote tags; remove tags in the Web UI. `read` and `write` set the base
 visibility only, so grants made in the Web UI stay.
 

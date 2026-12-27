@@ -296,6 +296,76 @@ func TestFrontmatterFormatKey(t *testing.T) {
 	}
 }
 
+func TestFrontmatterDateKey(t *testing.T) {
+	validCases := []struct {
+		raw  string
+		want string
+	}{
+		{"2026-08-15", "2026-08-15"},
+		{`"2026-08-15"`, "2026-08-15"},
+		{"'2026-08-15'", "2026-08-15"},
+		{"2024-02-29", "2024-02-29"},
+		{"1000-01-01", "1000-01-01"},
+	}
+	for _, tc := range validCases {
+		doc := "---\nid: 7\ndate: " + tc.raw + "\n---\nBody\n"
+		meta, body, err := frontmatter.Parse(doc)
+		if err != nil {
+			t.Fatalf("Parse date=%s failed: %v", tc.raw, err)
+		}
+		if meta.Values["date"] != tc.want {
+			t.Errorf("date(%s) = %#v, want %q", tc.raw, meta.Values["date"], tc.want)
+		}
+		if body != "Body\n" {
+			t.Errorf("body = %q, want %q", body, "Body\n")
+		}
+		rendered := frontmatter.Render(meta, body)
+		reparsed, _, err := frontmatter.Parse(rendered)
+		if err != nil {
+			t.Fatalf("reparse rendered date=%s failed: %v\nrendered=%q", tc.raw, err, rendered)
+		}
+		if reparsed.Values["date"] != tc.want {
+			t.Errorf("reparsed date(%s) = %#v, want %q", tc.raw, reparsed.Values["date"], tc.want)
+		}
+	}
+
+	invalidYAML := []string{
+		"",
+		"null",
+		"~",
+		`""`,
+		"20260815",
+		"true",
+		"[2026-08-15]",
+		"{y: 2026}",
+		`"0000-01-01"`,
+		`"0999-12-31"`,
+		`"2026-8-5"`,
+		`"2026/08/15"`,
+		`"2026-02-30"`,
+		`"2026-02-29"`,
+		`"2026-08-15 14:30:00"`,
+		`"2026-08-15T00:00:00Z"`,
+		`" 2026-08-15 "`,
+		"not-a-date",
+	}
+	for _, bad := range invalidYAML {
+		doc := "---\ndate: " + bad + "\n---\nBody\n"
+		if _, _, err := frontmatter.Parse(doc); err == nil {
+			t.Errorf("expected date: %s to be rejected", bad)
+		}
+	}
+
+	if got, err := frontmatter.ValidateDate("2026-08-15"); err != nil || got != "2026-08-15" {
+		t.Errorf("ValidateDate(2026-08-15) = (%q, %v), want (\"2026-08-15\", nil)", got, err)
+	}
+	for _, bad := range []any{nil, "", 20260815, true, []string{"2026-08-15"}, map[string]any{"d": "2026-08-15"}, "2026-02-30"} {
+		if _, err := frontmatter.ValidateDate(bad); err == nil {
+			t.Errorf("ValidateDate(%#v) succeeded, want error", bad)
+		}
+	}
+}
+
 func TestFrontmatterRawBodyPreservesCRLF(t *testing.T) {
 	cases := []struct {
 		name string

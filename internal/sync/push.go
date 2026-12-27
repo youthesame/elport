@@ -611,6 +611,9 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		if title := strField(edited, "title"); title != "" {
 			_, _ = fmt.Fprintf(stdout, "title: %s\n", title)
 		}
+		if date := strField(edited, "date"); date != "" && (!doc.HasID || !metaFieldMatchesRemote("date", date, nil, remoteDoc, rm)) {
+			_, _ = fmt.Fprintf(stdout, "date: %s\n", date)
+		}
 		if hasCategory {
 			_, _ = fmt.Fprintf(stdout, "category: %d\n", categoryID)
 		}
@@ -777,6 +780,9 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 	if title := strField(edited, "title"); title != "" {
 		payload["title"] = title
 	}
+	if date := strField(edited, "date"); date != "" {
+		payload["date"] = date
+	}
 	if hasCategory {
 		payload["category"] = categoryID
 	}
@@ -847,6 +853,11 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		if err := SaveState(baseURL, doc.Entity, eid, docPath, provisional); err != nil {
 			return "", err
 		}
+	}
+
+	dateChanged := false
+	if date, ok := payload["date"].(string); ok && date != "" && !unchanged && (isNew || !metaFieldMatchesRemote("date", date, nil, remoteDoc, rm)) {
+		dateChanged = true
 	}
 
 	stored := remoteDoc
@@ -982,6 +993,9 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 			applied[i] = fmt.Sprintf("%s=%s", ch.Field, ch.Keyword)
 		}
 		_, _ = fmt.Fprintf(stdout, "  permissions: %s\n", strings.Join(applied, " "))
+	}
+	if dateChanged {
+		_, _ = fmt.Fprintf(stdout, "  date: %s\n", payload["date"])
 	}
 	if shareURL := strField(stored, "sharelink"); shareURL != "" {
 		_, _ = fmt.Fprintf(stdout, "  → %s\n", shareURL)
