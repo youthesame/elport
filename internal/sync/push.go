@@ -356,6 +356,11 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 				unlockState()
 			}
 		}()
+		if !opts.DryRun && doc.raw != nil {
+			if err := verifyDocUnchanged(docPath, doc.raw, "push"); err != nil {
+				return "", err
+			}
+		}
 		remote = &Remote{API: api, Entity: doc.Entity, ID: doc.ID, BaseURL: baseURL}
 		saved, err = state.Load(baseURL, doc.Entity, strconv.Itoa(doc.ID))
 		if err != nil {
@@ -486,16 +491,14 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 	}
 
 	rm := remoteMeta(remoteDoc)
-	metaMatchesRemote := true
-	if title := strField(edited, "title"); title != "" && !remoteValEqual(remoteDoc["title"], title) {
-		metaMatchesRemote = false
+	resolvedCatalogs := map[string]any{}
+	if hasCategory {
+		resolvedCatalogs["category"] = categoryID
 	}
-	if hasCategory && !remoteValEqual(remoteDoc["category"], categoryID) && !SameMeta(rm["category"], edited["category"]) {
-		metaMatchesRemote = false
+	if hasStatus {
+		resolvedCatalogs["status"] = statusID
 	}
-	if hasStatus && !remoteValEqual(remoteDoc["status"], statusID) && !SameMeta(rm["status"], edited["status"]) {
-		metaMatchesRemote = false
-	}
+	metaMatchesRemote := len(diffMetaKeys(edited, resolvedCatalogs, remoteDoc, rm, true)) == 0
 	for _, ch := range permChanges {
 		if ch.Target != ch.Current {
 			metaMatchesRemote = false
@@ -614,14 +617,7 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		if rawStat, ok := edited["status"]; ok && rawStat != nil {
 			_, _ = fmt.Fprintf(stdout, "status: %v\n", rawStat)
 		}
-		existing := remoteTags(remoteDoc)
-		var newTags []string
-		for _, tag := range metaTags(meta) {
-			if !existing[tag] {
-				newTags = append(newTags, tag)
-			}
-		}
-		if len(newTags) > 0 {
+		if newTags := newMetaTags(meta, remoteDoc); len(newTags) > 0 {
 			_, _ = fmt.Fprintf(stdout, "tags +: %s\n", strings.Join(newTags, ", "))
 		}
 		for _, ref := range approved.Refs {
@@ -673,10 +669,13 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 			return "", lerr
 		}
 		defer unlockNew()
+		if err := MarkCreated(baseURL, doc.Entity, eid, false, docPath, targetCT); err != nil {
+			return "", fmt.Errorf("created %s/%d, but failed to save local state: %w", doc.Entity, eid, err)
+		}
 		meta.Set("id", eid)
 		meta.Set("entity", doc.Entity)
 		meta.Set("profile", resolvedProfile)
-		if verifyDocUnchanged(docPath, doc.raw) != nil {
+		if verifyDocUnchanged(docPath, doc.raw, "push") != nil {
 			return "", fmt.Errorf("created %s/%d, but %s changed during push, so the id was not written to it", doc.Entity, eid, filepath.Base(docPath))
 		}
 		if err := AtomicWriteDoc(docPath, frontmatter.Render(meta, doc.rawBody)); err != nil {
@@ -684,9 +683,6 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		}
 		doc.ID = eid
 		doc.HasID = true
-		if err := MarkCreated(baseURL, doc.Entity, eid, false, docPath, targetCT); err != nil {
-			return "", fmt.Errorf("created %s/%d, but failed to save local state: %w", doc.Entity, eid, err)
-		}
 		pendingCreate = true
 		remote = &Remote{API: api, Entity: doc.Entity, ID: eid, BaseURL: baseURL}
 	} else {
@@ -798,13 +794,7 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		if k == "body" {
 			continue
 		}
-		if k == "category" && (remoteValEqual(remoteDoc[k], v) || SameMeta(rm["category"], edited["category"])) {
-			continue
-		}
-		if k == "status" && (remoteValEqual(remoteDoc[k], v) || SameMeta(rm["status"], edited["status"])) {
-			continue
-		}
-		if !remoteValEqual(remoteDoc[k], v) {
+		if !metaFieldMatchesRemote(k, edited[k], v, remoteDoc, rm) {
 			payloadMatchesRemote = false
 			break
 		}
@@ -912,13 +902,9 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		WarnRawHTMLOnV6(ctx, api, string(doc.Body), stderr)
 	}
 
-	existingTags := remoteTags(remoteDoc)
-	for _, tag := range metaTags(meta) {
-		if !existingTags[tag] {
-			if err := api.AddTag(ctx, doc.Entity, eid, tag); err != nil {
-				return "", err
-			}
-			existingTags[tag] = true
+	for _, tag := range newMetaTags(meta, remoteDoc) {
+		if err := api.AddTag(ctx, doc.Entity, eid, tag); err != nil {
+			return "", err
 		}
 	}
 

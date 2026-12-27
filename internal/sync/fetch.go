@@ -65,14 +65,19 @@ func WriteNewDocNoClobber(docPath, content string) error {
 	return root.WriteNewNoClobber(filepath.Base(docPath), []byte(content), 0o600)
 }
 
-func rejectSidecarAttachmentCollisions(uploads []transclude.Upload, sidecars []string) error {
+func rejectSidecarAttachmentCollisions(uploads []transclude.Upload, docPath string, sidecars ...string) error {
+	docName := transclude.Fold(filepath.Base(docPath))
 	names := make(map[string]bool, len(sidecars))
 	for _, s := range sidecars {
 		names[transclude.Fold(filepath.Base(s))] = true
 	}
 	for _, u := range uploads {
 		name := transclude.UploadName(u)
-		if names[transclude.Fold(name)] {
+		folded := transclude.Fold(name)
+		if folded == docName {
+			return fmt.Errorf("document filename conflicts with attachment: %s", name)
+		}
+		if names[folded] {
 			return fmt.Errorf("sidecar conflicts with attachment: %s", name)
 		}
 	}
@@ -160,7 +165,7 @@ func PlaceAttachments(ctx context.Context, docDir string, remote *Remote, upload
 			return nil, err
 		}
 
-		data, err := remote.Download(ctx, upload.ID)
+		data, err := DownloadVerified(ctx, remote, upload)
 		if err != nil {
 			return nil, err
 		}
@@ -218,7 +223,7 @@ func FetchDocument(ctx context.Context, doc *Document, api API, cfg *config.Data
 		}
 	}
 	attachments := ReversibleUploads(uploads)
-	if err := rejectSidecarAttachmentCollisions(attachments, []string{SidecarPath(docPath), BaseSidecarPath(docPath)}); err != nil {
+	if err := rejectSidecarAttachmentCollisions(attachments, docPath, SidecarPath(docPath), BaseSidecarPath(docPath)); err != nil {
 		return "", err
 	}
 	suffixed := make([]suffixedUpload, len(attachments))

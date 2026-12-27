@@ -478,7 +478,7 @@ func IsHTML(remoteDoc map[string]any) bool {
 }
 
 func IsHiddenUpload(u transclude.Upload) bool {
-	return strings.HasPrefix(transclude.UploadName(u), ".")
+	return strings.HasPrefix(transclude.UploadName(u), ".") || strings.HasPrefix(transclude.SafeName(u.RealName), ".")
 }
 
 func ReversibleUploads(uploads []transclude.Upload) []transclude.Upload {

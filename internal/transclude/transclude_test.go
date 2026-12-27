@@ -343,6 +343,15 @@ func TestQueryEmptyFirstParamNameUploadsOrderSafeNameWinDriveAndReadableHTML(t *
 		t.Fatalf("NameUploads did not preserve input order: %+v", named)
 	}
 
+	hiddenDups := transclude.NameUploads([]transclude.Upload{
+		{ID: 12, RealName: ".env", LongName: "b"},
+		{ID: 11, RealName: ".env", LongName: "a"},
+		{ID: 13, RealName: ".env-12", LongName: "c"},
+	})
+	if hiddenDups[1].ElportName != ".env" || hiddenDups[0].ElportName != ".env-12" || !strings.HasPrefix(hiddenDups[2].ElportName, ".") {
+		t.Fatalf("duplicate dot-prefixed uploads lost leading dot: %+v", hiddenDups)
+	}
+
 	if got := transclude.SafeNameForPlatform("C:report.csv", true); got != "report.csv" {
 		t.Errorf("SafeNameForPlatform(C:report.csv, win) = %q, want report.csv", got)
 	}

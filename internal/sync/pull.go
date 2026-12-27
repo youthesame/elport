@@ -19,13 +19,13 @@ import (
 	"github.com/youthesame/elport/internal/transclude"
 )
 
-func verifyDocUnchanged(docPath string, initial []byte) error {
+func verifyDocUnchanged(docPath string, initial []byte, cmd string) error {
 	current, err := os.ReadFile(docPath)
 	if err != nil {
 		return err
 	}
 	if !bytes.Equal(current, initial) {
-		return errors.New("local document changed during pull; re-run 'elport pull'")
+		return fmt.Errorf("local document changed during %s; re-run 'elport %s'", cmd, cmd)
 	}
 	return nil
 }
@@ -97,10 +97,10 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		if metaEqual(merged, doc.Meta) && mapEqual(newBase, baseMeta) {
 			return UpToDate, nil
 		}
+		if err := verifyDocUnchanged(docPath, initialRaw, "pull"); err != nil {
+			return "", err
+		}
 		if !metaEqual(merged, doc.Meta) {
-			if err := verifyDocUnchanged(docPath, initialRaw); err != nil {
-				return "", err
-			}
 			if err := AtomicWriteDoc(docPath, frontmatter.Render(merged, string(doc.Body))); err != nil {
 				return "", err
 			}
@@ -128,10 +128,10 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 	if !hasBase && strings.TrimSpace(string(doc.Body)) != "" {
 		if adopted := tryAdoptNoBase(doc, targetCT, curCT, remoteDoc, saved, uploads, cfg, baseURL, ""); adopted != nil {
 			mergedMeta, newBase := mergeMeta(doc.Meta, baseMeta, remoteDoc)
+			if err := verifyDocUnchanged(docPath, initialRaw, "pull"); err != nil {
+				return "", err
+			}
 			if !metaEqual(mergedMeta, doc.Meta) {
-				if err := verifyDocUnchanged(docPath, initialRaw); err != nil {
-					return "", err
-				}
 				if err := AtomicWriteDoc(docPath, frontmatter.Render(mergedMeta, doc.rawBody)); err != nil {
 					return "", err
 				}
@@ -198,19 +198,20 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 	source := LocalBody(lifted.source)
 	used := lifted.used
 
+	sidecar := SidecarPath(docPath)
+	if err := rejectSidecarAttachmentCollisions(used, docPath, sidecar, BaseSidecarPath(docPath)); err != nil {
+		return "", err
+	}
+	suffixed := make([]suffixedUpload, len(used))
+	for i, u := range used {
+		suffixed[i] = suffixedUpload{upload: u, suffix: ".remote"}
+	}
+	if err := rejectAttachmentConflictNameCollisions(used, suffixed); err != nil {
+		return "", err
+	}
+
 	noBaseConflict := !hasBase && strings.TrimSpace(string(doc.Body)) != "" && doc.Body != source
 	if noBaseConflict {
-		sidecar := SidecarPath(docPath)
-		if err := rejectSidecarAttachmentCollisions(used, []string{sidecar}); err != nil {
-			return "", err
-		}
-		suffixed := make([]suffixedUpload, len(used))
-		for i, u := range used {
-			suffixed[i] = suffixedUpload{upload: u, suffix: ".remote"}
-		}
-		if err := rejectAttachmentConflictNameCollisions(used, suffixed); err != nil {
-			return "", err
-		}
 		if err := rejectExistingSidecars(docDir, []sidecarWrite{{name: filepath.Base(sidecar), content: lifted.fullSource}}); err != nil {
 			return "", err
 		}
@@ -228,13 +229,6 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		return "", errors.New(msg)
 	}
 
-	suffixed := make([]suffixedUpload, len(used))
-	for i, u := range used {
-		suffixed[i] = suffixedUpload{upload: u, suffix: ".remote"}
-	}
-	if err := rejectAttachmentConflictNameCollisions(used, suffixed); err != nil {
-		return "", err
-	}
 	nameSet := map[string]bool{}
 	for _, u := range used {
 		nameSet[transclude.UploadName(u)] = true
@@ -245,13 +239,29 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 	}
 	sort.Strings(names)
 	var newFiles []string
+	regularExisting := make(map[string]bool, len(names))
 	for _, n := range names {
-		if _, err := os.Lstat(filepath.Join(docDir, n)); errors.Is(err, os.ErrNotExist) {
+		info, err := os.Lstat(filepath.Join(docDir, n))
+		if errors.Is(err, os.ErrNotExist) {
 			newFiles = append(newFiles, n)
+		} else if err != nil {
+			return "", err
+		} else if info.Mode().IsRegular() {
+			regularExisting[n] = true
 		}
 	}
 
-	attConflicts, err := PlaceAttachments(ctx, docDir, remote, used, ".remote", stderr)
+	toPlace := used
+	if hasBase && upToDate && doc.Body == source {
+		toPlace = make([]transclude.Upload, 0, len(used))
+		for _, u := range used {
+			if !regularExisting[transclude.UploadName(u)] {
+				toPlace = append(toPlace, u)
+			}
+		}
+	}
+
+	attConflicts, err := PlaceAttachments(ctx, docDir, remote, toPlace, ".remote", stderr)
 	if err != nil {
 		return "", err
 	}
@@ -263,11 +273,14 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 	}
 
 	mergedMeta, newBase := mergeMeta(doc.Meta, baseMeta, remoteDoc)
-	if err := verifyDocUnchanged(docPath, initialRaw); err != nil {
+	docChanged := !upToDate || !metaEqual(mergedMeta, doc.Meta) || doc.Body != source
+	if err := verifyDocUnchanged(docPath, initialRaw, "pull"); err != nil {
 		return "", err
 	}
-	if err := AtomicWriteDoc(docPath, frontmatter.Render(mergedMeta, string(source))); err != nil {
-		return "", err
+	if docChanged {
+		if err := AtomicWriteDoc(docPath, frontmatter.Render(mergedMeta, string(source))); err != nil {
+			return "", err
+		}
 	}
 
 	record := map[string]any{
@@ -312,8 +325,16 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		title = PathStem(filepath.Base(docPath))
 	}
 	_, _ = fmt.Fprintf(stdout, "pulled %s/%d: %s\n", doc.Entity, doc.ID, title)
-	wrote := append([]string{filepath.Base(docPath)}, newFiles...)
-	_, _ = fmt.Fprintf(stdout, "  wrote %s\n", strings.Join(wrote, ", "))
+	var wrote []string
+	if docChanged {
+		wrote = append(wrote, filepath.Base(docPath))
+	}
+	wrote = append(wrote, newFiles...)
+	if len(wrote) > 0 {
+		_, _ = fmt.Fprintf(stdout, "  wrote %s\n", strings.Join(wrote, ", "))
+	} else {
+		_, _ = fmt.Fprintln(stdout, "  up to date")
+	}
 	if shareURL := strField(remoteDoc, "sharelink"); shareURL != "" {
 		_, _ = fmt.Fprintf(stdout, "  → %s\n", shareURL)
 	}

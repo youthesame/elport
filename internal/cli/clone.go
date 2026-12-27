@@ -53,6 +53,18 @@ func whereSaved(saved map[string]any) string {
 	return "an unrecorded path"
 }
 
+func missingRecordedPath(saved map[string]any) (string, bool) {
+	recorded := strVal(saved, "path")
+	if recorded == "" {
+		return "", false
+	}
+	info, err := os.Stat(recorded)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && !info.Mode().IsRegular()) {
+		return recorded, true
+	}
+	return "", false
+}
+
 func runNew(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env) error {
 	outPath := cmd.Output
 	if _, err := os.Lstat(outPath); err == nil {
@@ -88,7 +100,8 @@ func runNew(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env
 	} else if cmd.Format == "html" {
 		meta.Set("format", "html")
 	}
-	if err := sync.WriteNewDocNoClobber(outPath, frontmatter.Render(meta, "")); err != nil {
+	initialContent := frontmatter.Render(meta, "")
+	if err := sync.WriteNewDocNoClobber(outPath, initialContent); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return fmt.Errorf("output already exists: %s\nto create an entity from an existing note, run: elport push %s", outPath, outPath)
 		}
@@ -107,11 +120,15 @@ func runNew(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env
 		return err
 	}
 	defer unlockState()
-	meta.Set("id", eid)
-	if err := sync.AtomicWriteDoc(outPath, frontmatter.Render(meta, "")); err != nil {
+	if err := sync.MarkCreated(c.Root(), cmd.Entity, eid, false, outPath, targetCT); err != nil {
 		return err
 	}
-	if err := sync.MarkCreated(c.Root(), cmd.Entity, eid, false, outPath, targetCT); err != nil {
+	current, err := os.ReadFile(outPath)
+	if err != nil || !bytes.Equal(current, []byte(initialContent)) {
+		return fmt.Errorf("created %s/%d, but %s changed during new, so the id was not written to it", cmd.Entity, eid, filepath.Base(outPath))
+	}
+	meta.Set("id", eid)
+	if err := sync.AtomicWriteDoc(outPath, frontmatter.Render(meta, "")); err != nil {
 		return err
 	}
 	remoteDoc, err := c.Get(ctx, cmd.Entity, eid)
@@ -121,6 +138,7 @@ func runNew(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env
 	if err := sync.SaveState(c.Root(), cmd.Entity, eid, outPath, map[string]any{
 		"remote_base":  strVal(remoteDoc, "body"),
 		"local_base":   "",
+		"meta_base":    map[string]any{"title": cmd.Title},
 		"content_type": targetCT,
 	}); err != nil {
 		return err
@@ -165,7 +183,11 @@ func cloneTo(
 			return "", err
 		}
 	}
-	entity, eid, err := parseRemoteTarget(target, explicitEntity, "experiments", c)
+	defaultEntity, err := configuredEntity(explicitEntity, data)
+	if err != nil {
+		return "", err
+	}
+	entity, eid, err := parseRemoteTarget(target, explicitEntity, defaultEntity, c)
 	if err != nil {
 		return "", err
 	}
@@ -175,13 +197,17 @@ func cloneTo(
 	}
 	if _, err := os.Stat(basePath); err == nil {
 		saved, _ := state.Load(c.Root(), entity, strconv.Itoa(eid))
+		if recorded, missing := missingRecordedPath(saved); missing {
+			return "", fmt.Errorf("%s/%d was tracked at %s (no longer found on disk); if moved, work there, or delete its base to start over: %s", entity, eid, recorded, basePath)
+		}
 		return "", fmt.Errorf("%s/%d already has a working copy at %s; pull there instead (to start over, delete its base: %s)", entity, eid, whereSaved(saved), basePath)
 	}
 	meta := frontmatter.NewMeta()
 	meta.Set("id", eid)
 	meta.Set("entity", entity)
 	meta.Set("profile", resolvedProfile)
-	if err := sync.WriteNewDocNoClobber(outPath, frontmatter.Render(meta, "")); err != nil {
+	initialContent := frontmatter.Render(meta, "")
+	if err := sync.WriteNewDocNoClobber(outPath, initialContent); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return "", fmt.Errorf("output already exists: %s", outPath)
 		}
@@ -189,7 +215,9 @@ func cloneTo(
 	}
 	if _, err := sync.Pull(ctx, outPath, c, data, profile, stdout, stderr); err != nil {
 		if _, serr := os.Stat(basePath); errors.Is(serr, os.ErrNotExist) {
-			_ = os.Remove(outPath)
+			if current, rerr := os.ReadFile(outPath); rerr == nil && bytes.Equal(current, []byte(initialContent)) {
+				_ = os.Remove(outPath)
+			}
 		}
 		return "", err
 	}
@@ -217,6 +245,11 @@ func runCloneAll(ctx context.Context, cmd *Command, stdout, stderr io.Writer, en
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return ExitError
 	}
+	defaultEnt, err := configuredEntity("", data)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return ExitError
+	}
 	profileName, c, err := resolveClient(data, cmd.Profile, "", stderr, env)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
@@ -233,7 +266,7 @@ func runCloneAll(ctx context.Context, cmd *Command, stdout, stderr io.Writer, en
 			}
 			ent, _ := meta.Values["entity"].(string)
 			if ent == "" {
-				ent = "experiments"
+				ent = defaultEnt
 			}
 			prof, _ := meta.Values["profile"].(string)
 			id, err := frontmatter.ValidateID(meta.Values["id"])
@@ -281,17 +314,7 @@ func runCloneAll(ctx context.Context, cmd *Command, stdout, stderr io.Writer, en
 				return ExitError
 			}
 			eidStr := strconv.Itoa(eid)
-			prefix := eidStr + "-"
-			alreadyTaken := present[presentKey{profile: profileName, entity: entity, id: eid}]
-			if !alreadyTaken {
-				for name := range taken {
-					if name == eidStr || strings.HasPrefix(name, prefix) {
-						alreadyTaken = true
-						break
-					}
-				}
-			}
-			if alreadyTaken {
+			if present[presentKey{profile: profileName, entity: entity, id: eid}] {
 				counts["·"]++
 				continue
 			}
@@ -301,8 +324,28 @@ func runCloneAll(ctx context.Context, cmd *Command, stdout, stderr io.Writer, en
 				return ExitError
 			}
 			if saved != nil {
+				if recorded, missing := missingRecordedPath(saved); missing {
+					basePath, _ := state.Path(c.Root(), entity, eidStr)
+					counts["!"]++
+					_, _ = fmt.Fprintf(stdout, "! %s/%d  missing working copy at %s (if moved, work there, or delete base to re-clone: %s)\n", entity, eid, recorded, basePath)
+				} else {
+					counts["·"]++
+					_, _ = fmt.Fprintf(stdout, "· %s/%d  working copy at %s\n", entity, eid, whereSaved(saved))
+				}
+				continue
+			}
+			prefix := eidStr + "-"
+			alreadyTaken := false
+			for name := range taken {
+				if name == eidStr || strings.HasPrefix(name, prefix) {
+					if _, err := os.Lstat(filepath.Join(folder, name, "report.md")); err == nil {
+						alreadyTaken = true
+						break
+					}
+				}
+			}
+			if alreadyTaken {
 				counts["·"]++
-				_, _ = fmt.Fprintf(stdout, "· %s/%d  working copy at %s\n", entity, eid, whereSaved(saved))
 				continue
 			}
 
@@ -316,13 +359,15 @@ func runCloneAll(ctx context.Context, cmd *Command, stdout, stderr io.Writer, en
 				if err := os.MkdirAll(filepath.Dir(directory), 0o755); err != nil {
 					return "", err
 				}
-				if err := os.Mkdir(directory, 0o755); err != nil {
-					return "", err
+				if !taken[dirName] {
+					if err := os.Mkdir(directory, 0o755); err != nil {
+						return "", err
+					}
 				}
 				res, err := cloneTo(ctx, eidStr, entity, docPath, profileName, c, data, profileName, &capOut, &capErr, env)
 				if err != nil {
 					if _, berr := os.Stat(basePath); errors.Is(berr, os.ErrNotExist) {
-						_ = os.RemoveAll(directory)
+						_ = os.Remove(directory)
 					}
 					return "", err
 				}
@@ -358,7 +403,7 @@ func runCloneAll(ctx context.Context, cmd *Command, stdout, stderr io.Writer, en
 	for _, item := range []struct {
 		m string
 		w string
-	}{{"✓", "done"}, {"·", sync.UpToDate}, {"*", "to sync"}, {"✗", "failed"}} {
+	}{{"✓", "done"}, {"·", sync.UpToDate}, {"*", "to sync"}, {"!", "missing"}, {"✗", "failed"}} {
 		if counts[item.m] > 0 {
 			tally = append(tally, fmt.Sprintf("%d %s", counts[item.m], item.w))
 		}
