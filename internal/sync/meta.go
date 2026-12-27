@@ -191,6 +191,9 @@ func remoteMeta(remoteDoc map[string]any) map[string]any {
 			out["title"] = s
 		}
 	}
+	if s := strField(remoteDoc, "date"); frontmatter.IsValidDate(s) {
+		out["date"] = s
+	}
 	if _, ok := remoteDoc["category_title"]; ok {
 		out["category"] = catalog("category")
 	}
@@ -250,6 +253,10 @@ func mergeMeta(meta frontmatter.Meta, base map[string]any, remoteDoc map[string]
 	}
 	rm := remoteMeta(remoteDoc)
 	for _, key := range SyncedMetaKeys {
+		if key == "date" && !meta.Has("date") {
+			delete(newBase, key)
+			continue
+		}
 		val, present := rm[key]
 		if !present {
 			continue
@@ -495,12 +502,12 @@ func metaFieldMatchesRemote(key string, val, resolved any, remoteDoc, rm map[str
 
 func diffMetaKeys(edited, resolved, remoteDoc, rm map[string]any, online bool) []string {
 	var diffs []string
-	for _, key := range []string{"title", "category", "status"} {
+	for _, key := range []string{"title", "date", "category", "status"} {
 		val, ok := edited[key]
 		if !ok || val == nil {
 			continue
 		}
-		if key == "title" && strField(edited, key) == "" {
+		if (key == "title" || key == "date") && strField(edited, key) == "" {
 			continue
 		}
 		if online && metaFieldMatchesRemote(key, val, resolved[key], remoteDoc, rm) {

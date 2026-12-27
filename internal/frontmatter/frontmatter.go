@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
@@ -43,6 +44,7 @@ var AllowedKeys = []string{
 	"id",
 	"entity",
 	"title",
+	"date",
 	"tags",
 	"category",
 	"status",
@@ -53,19 +55,13 @@ var AllowedKeys = []string{
 	"format",
 }
 
-var allowedKeySet = map[string]bool{
-	"id":          true,
-	"entity":      true,
-	"title":       true,
-	"tags":        true,
-	"category":    true,
-	"status":      true,
-	"profile":     true,
-	"read":        true,
-	"write":       true,
-	"attachments": true,
-	"format":      true,
-}
+var allowedKeySet = func() map[string]bool {
+	set := make(map[string]bool, len(AllowedKeys))
+	for _, k := range AllowedKeys {
+		set[k] = true
+	}
+	return set
+}()
 
 var utf8BOM = []byte{0xef, 0xbb, 0xbf}
 
@@ -152,6 +148,19 @@ func ValidateID(value any) (int, error) {
 		}
 	}
 	return 0, errors.New("id must be a positive integer")
+}
+
+func IsValidDate(s string) bool {
+	t, err := time.Parse(time.DateOnly, s)
+	return err == nil && t.Year() >= 1000
+}
+
+func ValidateDate(value any) (string, error) {
+	s, ok := value.(string)
+	if !ok || !IsValidDate(s) {
+		return "", errors.New("date must be a valid YYYY-MM-DD date")
+	}
+	return s, nil
 }
 
 func ParseServerID(value any) (int, error) {
@@ -564,6 +573,13 @@ func Parse(text string) (Meta, string, error) {
 			return NewMeta(), "", err
 		}
 		meta.Values["id"] = id
+	}
+	if v, exists := meta.Values["date"]; exists {
+		d, err := ValidateDate(v)
+		if err != nil {
+			return NewMeta(), "", err
+		}
+		meta.Values["date"] = d
 	}
 	for _, key := range []string{"title", "profile"} {
 		if v, exists := meta.Values[key]; exists && v != nil {

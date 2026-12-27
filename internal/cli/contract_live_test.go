@@ -160,26 +160,36 @@ func (u liveUser) raw(t *testing.T, method, path, body string) (int, http.Header
 	return resp.StatusCode, resp.Header, data
 }
 
-func (u liveUser) get(t *testing.T, eid int) map[string]any {
+func (u liveUser) getEntity(t *testing.T, entity string, eid int) map[string]any {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	got, err := u.api(t).GetRaw(ctx, "experiments", eid)
+	got, err := u.api(t).GetRaw(ctx, entity, eid)
 	if err != nil {
-		t.Fatalf("GET experiments/%d: %v", eid, err)
+		t.Fatalf("GET %s/%d: %v", entity, eid, err)
 	}
 	return got
 }
 
-func (u liveUser) patch(t *testing.T, eid int, payload map[string]any) map[string]any {
+func (u liveUser) patchEntity(t *testing.T, entity string, eid int, payload map[string]any) map[string]any {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	got, err := u.api(t).Patch(ctx, "experiments", eid, payload)
+	got, err := u.api(t).Patch(ctx, entity, eid, payload)
 	if err != nil {
-		t.Fatalf("PATCH experiments/%d %v: %v", eid, payload, err)
+		t.Fatalf("PATCH %s/%d %v: %v", entity, eid, payload, err)
 	}
 	return got
+}
+
+func (u liveUser) get(t *testing.T, eid int) map[string]any {
+	t.Helper()
+	return u.getEntity(t, "experiments", eid)
+}
+
+func (u liveUser) patch(t *testing.T, eid int, payload map[string]any) map[string]any {
+	t.Helper()
+	return u.patchEntity(t, "experiments", eid, payload)
 }
 
 func (u liveUser) uploads(t *testing.T, eid int) []map[string]any {
@@ -610,6 +620,82 @@ func TestLiveContract(t *testing.T) {
 		owner.mustRun(t, secWork, "push", "--force", secDoc)
 		if ups := owner.uploads(t, secID); len(ups) != 0 {
 			t.Fatalf("remote HTML paths must NEVER authorize uploading local secret.csv, got %d upload(s): %v", len(ups), ups)
+		}
+	})
+
+	t.Run("opt-in front matter date sync on experiments and items", func(t *testing.T) {
+		for _, entity := range []string{"experiments", "items"} {
+			t.Run(entity, func(t *testing.T) {
+				owner := target.user(t, target.ownerKey)
+				work := t.TempDir()
+				doc := filepath.Join(work, "report.md")
+				writeFile(t, doc, []byte(fmt.Sprintf("---\nentity: %s\ntitle: Date contract %s\ndate: 2026-08-15\n---\n# Date\n\nbody\n", entity, entity)))
+
+				dry := owner.mustRun(t, work, "push", "-n", doc)
+				if !strings.Contains(dry.stdout, "date: 2026-08-15\n") {
+					t.Fatalf("push -n missing date line: %s", dry)
+				}
+				pushed := owner.mustRun(t, work, "push", doc)
+				if !strings.Contains(pushed.stdout, "  date: 2026-08-15\n") {
+					t.Fatalf("push stdout missing date line: %s", pushed)
+				}
+				eid := docID(t, doc)
+				if got := field(owner.getEntity(t, entity, eid), "date"); got != "2026-08-15" {
+					t.Fatalf("remote %s/%d date = %q, want 2026-08-15", entity, eid, got)
+				}
+				if res := owner.mustRun(t, work, "status", work); !strings.Contains(res.stdout, "1 "+sync.UpToDate) {
+					t.Fatalf("status after date push should be up to date: %s", res)
+				}
+
+				second := target.user(t, target.ownerKey)
+				cloneDir := t.TempDir()
+				cloned := filepath.Join(cloneDir, "report.md")
+				second.mustRun(t, cloneDir, "clone", "--entity", entity, strconv.Itoa(eid), "-o", cloned)
+				clonedMeta, _ := readDoc(t, cloned)
+				if clonedMeta.Has("date") {
+					t.Fatalf("clone must omit date: by default, got %#v", clonedMeta.Values)
+				}
+
+				owner.patchEntity(t, entity, eid, map[string]any{"date": "2026-09-01"})
+
+				second.mustRun(t, cloneDir, "pull", cloned)
+				clonedMeta, _ = readDoc(t, cloned)
+				if clonedMeta.Has("date") {
+					t.Fatalf("pull on non-opted-in document must not inject date:, got %#v", clonedMeta.Values)
+				}
+
+				owner.mustRun(t, work, "pull", doc)
+				meta, body := readDoc(t, doc)
+				if fmt.Sprint(meta.Values["date"]) != "2026-09-01" {
+					t.Fatalf("pull on opted-in document did not update date: got %#v, want 2026-09-01", meta.Values["date"])
+				}
+				if res := owner.mustRun(t, work, "status", work); !strings.Contains(res.stdout, "1 "+sync.UpToDate) {
+					t.Fatalf("status after date pull should be up to date: %s", res)
+				}
+
+				meta.Delete("date")
+				writeFile(t, doc, []byte(frontmatter.Render(meta, body)))
+				owner.patchEntity(t, entity, eid, map[string]any{"date": "2026-10-05"})
+				owner.mustRun(t, work, "pull", doc)
+				meta, body = readDoc(t, doc)
+				if meta.Has("date") {
+					t.Fatalf("pull after opt-out must keep date omitted, got %#v", meta.Values)
+				}
+
+				meta.Set("date", "2026-09-01")
+				writeFile(t, doc, []byte(frontmatter.Render(meta, body)))
+				st := owner.mustRun(t, work, "status", doc)
+				if !strings.Contains(st.stdout, "metadata: date\n") {
+					t.Fatalf("status after re-adding original date should report metadata: date: %s", st)
+				}
+				rePushed := owner.mustRun(t, work, "push", doc)
+				if !strings.Contains(rePushed.stdout, "  date: 2026-09-01\n") {
+					t.Fatalf("re-push stdout missing date line: %s", rePushed)
+				}
+				if got := field(owner.getEntity(t, entity, eid), "date"); got != "2026-09-01" {
+					t.Fatalf("remote %s/%d date after re-add push = %q, want 2026-09-01", entity, eid, got)
+				}
+			})
 		}
 	})
 }

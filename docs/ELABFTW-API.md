@@ -35,9 +35,9 @@
     immediate `GET`, including normalized bodies and metadata/permission changes; empty body comes back `null`).
 - User: `GET /api/v2/users/me` (`team` = active team ID, `teams`).
 - List: `GET /api/v2/{entity}?scope=&limit=&offset=` (`scope` 1 = own, 2 = team, 3 = everything). Each row
-  carries `created_at` (`"2026-11-02 14:55:13"`, server time), the editable experiment `date`, and the owner as
-  `userid` / `fullname` (measured demo 6.0.9, 2026-11-03: `scope=1` returned only the key owner's rows,
-  `scope=2` every author in the active team).
+  carries `created_at` (`"2026-11-02 14:55:13"`, server time), the editable `date` (`"YYYY-MM-DD"`, present on
+  both `experiments` and `items`), and the owner as `userid` / `fullname` (measured demo 6.0.9, 2026-11-03:
+  `scope=1` returned only the key owner's rows, `scope=2` every author in the active team).
   - Ordering and filters (measured demo 6.0.9, 2026-11-13): `order=` with `sort=asc|desc`. Measured to sort:
     `comment`, `lastchange`, `title`, `id`, `date`, `user`; openapi also lists `cat`, `customid`, `rating`,
     `status` (not measured). Without `sort` the API returns `desc`, **not** the user's Web UI `sort`/`orderby`
@@ -200,6 +200,23 @@ Normalization details (measured 2026-08-07/08, demo 5.6.12, `content_type:2`):
   items, matching the returned `{id, title}` entries. Setting uses `PATCH` with `{"status": <id>}`. A bad ID 500s
   because of the foreign-key constraint, while a name string is ignored, so elport resolves and validates names and
   IDs locally against existing entries. No auto-creation.
+- Date (measured local contract container 6.0.9, 2026-12-27): present on **both `experiments` and `items`** in
+  single-entity `GET`, `PATCH` responses, and list rows as a `"YYYY-MM-DD"` string (defaulting on creation to the
+  server's current date, matching the date prefix of `created_at`). `GET /api/v2/{entity}?order=date&sort=asc|desc`
+  sorts by `date` on both `experiments` and `items`.
+  - **`POST /api/v2/{entity}` silently ignores `date`** (returns 201 with today's server date even for valid or
+    invalid `date` values); setting `date` requires `PATCH`.
+  - **`PATCH /api/v2/{entity}/{id}`** accepts `{"date": "YYYY-MM-DD"}` standalone or combined atomically with
+    `title`/`body`/`content_type` (200, returned in the `PATCH` response and identical on immediate `GET`).
+    Changing `date` advances `modified_at` and leaves `body` and `content_type` untouched (including in Markdown
+    `content_type: 2`, with no body normalization); patching the existing `date` leaves `modified_at` unchanged.
+  - **No API-layer format validation (passes through to MySQL strict-mode `DATE`)**: MySQL silently normalizes
+    `"2026/08/15"` → `"2026-08-15"`, `"2026-8-5"` → `"2026-08-05"`, `"2026-08-15 14:30:00"` → `"2026-08-15"`,
+    `" 2026-08-15 "` → `"2026-08-15"`, and integer `20260815` → `"2026-08-15"` (all 200). Invalid or empty
+    values (`"2026-02-30"`, `"2026-02-29"`, `"2026-13-01"`, `"2026-08-15T14:30:00Z"`, `"0000-00-00"`, `""`,
+    `null`, `"not-a-date"`) fail with **HTTP 500** (MySQL error `1292: Incorrect date value ... for column 'date'`,
+    leaving stored `date` unchanged; `null` is coerced to `""` and cannot clear `date`). Clients must validate
+    strict `YYYY-MM-DD` calendar dates locally before sending.
 
 ## Comments (measured 5.6.12, 2026-08-11)
 

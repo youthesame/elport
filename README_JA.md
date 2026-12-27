@@ -117,6 +117,7 @@ Raw data: [raw.csv](data/raw.csv)
 | `entity` | `experiments` \| `items` | 既定 `experiments` |
 | `format` | `html` \| `markdown` | 省略可。新規作成の既定は `html`、既存エンティティはサーバー側のモードに追従 |
 | `title` | 文字列 | 初回作成時はファイル名が既定 |
+| `date` | `YYYY-MM-DD` | オプトイン：`experiments`・`items` ともにフロントマターに書いた場合のみ同期（`new`・`clone`・`pull` では既定で省略） |
 | `tags` | リスト（単一値も可） | 追加のみ。`pull` ではローカルとリモートの和集合（削除は Web UI） |
 | `category` | ID または既存カテゴリ名 | 新規作成はしない |
 | `status` | ID または既存ステータス名 | 新規作成はしない |

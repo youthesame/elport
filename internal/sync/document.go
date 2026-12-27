@@ -36,7 +36,7 @@ var EntityPages = map[string]string{
 	"items":       "database.php",
 }
 
-var SyncedMetaKeys = []string{"title", "category", "status", "read", "write"}
+var SyncedMetaKeys = []string{"title", "date", "category", "status", "read", "write"}
 
 type Document struct {
 	Path    string
