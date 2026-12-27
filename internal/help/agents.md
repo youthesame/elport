@@ -5,10 +5,11 @@ These rules cover the remaining choices where elport cannot tell whether the use
 
 ## Workflows
 
-- **Find & read**: `elport list -q <term>` (or `--scope team --order lastchange|comment`) → `elport view <id>`
-  (add `-o <empty-dir>` for attachments; stdout is the body or saved paths, stderr lists links and items outside the body).
-  `elport view <id> --json` prints the raw API entity (shape varies across eLabFTW 5.x/6.x; may include commenters'
-  email or ORCID); `elport view <id> --attachment <name> > file` writes one attachment by its elport name (refuses a
+- **Find & read**: `elport list -q <term>` (or `--scope team --order lastchange|comment`) → `elport view [<doc-or-id>]`
+  (accepts a local Document path, Entity ID, or URL, defaulting to `report.md`, and always reads the remote Entity; add `-o <empty-dir>` for
+  attachments; stdout is the body or saved paths, stderr lists links and items outside the body).
+  `elport view <doc-or-id> --json` prints the raw API entity (shape varies across eLabFTW 5.x/6.x; may include commenters'
+  email or ORCID); `elport view <doc-or-id> --attachment <name> > file` writes one attachment by its elport name (refuses a
   terminal; verifies SHA-256 before writing when the server provides a valid digest); `elport revisions [<doc-or-id>]` lists body revisions and `--rev <id>` prints one body
   verbatim (not every save makes a revision; ignore its `content_type`). All print to stdout only.
   `elport view <url> --attachment-id <upload id> > file` writes one attachment by its upload id (same checks).

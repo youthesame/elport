@@ -290,3 +290,86 @@ func TestRevisionsTargets(t *testing.T) {
 		t.Fatalf("revisions must not add local files: %v", names)
 	}
 }
+
+func TestViewAcceptsLocalDocument(t *testing.T) {
+	f := newFakeELab(t)
+	work := t.TempDir()
+	env := f.env(work, false)
+	f.raw["GET items/8"] = `{"id":8,"title":"Item 8","content_type":2,"body":"remote item body\n","uploads":[{"id":21,"real_name":"foo.txt","long_name":"x/foo.txt","storage":1,"hash_algorithm":"sha256","hash":"` + sha("hello attachment") + `"}]}`
+	f.raw["GET items/8/uploads"] = `[{"id":21,"real_name":"foo.txt","long_name":"x/foo.txt","storage":1,"hash_algorithm":"sha256","hash":"` + sha("hello attachment") + `"}]`
+	f.raw["GET items/8/uploads/21"] = "hello attachment"
+	f.raw["GET experiments/8"] = `{"id":8,"title":"Exp 8","content_type":2,"body":"remote exp body\n","uploads":[]}`
+
+	write := func(rel, content string) string {
+		p := filepath.Join(work, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	report := write("report.md", "---\nid: 8\nentity: experiments\nprofile: lab\n---\n\nlocal unsynced text\n")
+	itemDoc := write("dir/item.md", "---\nid: 8\nentity: items\nprofile: lab\n---\n\nlocal item text\n")
+	bareDoc := write("bare.md", "---\nid: 8\nprofile: lab\n---\n\nlocal bare text\n")
+	noID := write("noid.md", "---\ntitle: Draft\n---\n\nlocal draft\n")
+
+	t.Chdir(work)
+	code, stdout, stderr := run(env, "view")
+	if code != cli.ExitOK || stdout != "remote exp body\n" {
+		t.Fatalf("view default report.md: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = run(env, "view", report)
+	if code != cli.ExitOK || stdout != "remote exp body\n" {
+		t.Fatalf("view local doc: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	gotLocal, _ := os.ReadFile(report)
+	if !strings.Contains(string(gotLocal), "local unsynced text") {
+		t.Fatalf("view must not mutate local document: %q", string(gotLocal))
+	}
+
+	code, stdout, stderr = run(env, "view", itemDoc, "--json")
+	if code != cli.ExitOK || !strings.Contains(stdout, `"title": "Item 8"`) {
+		t.Fatalf("view local doc --json: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = run(env, "view", itemDoc, "--attachment", "foo.txt")
+	if code != cli.ExitOK || stdout != "hello attachment" {
+		t.Fatalf("view local doc --attachment: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	snapDir := filepath.Join(t.TempDir(), "snap")
+	code, stdout, stderr = run(env, "view", itemDoc, "-o", snapDir)
+	if code != cli.ExitOK {
+		t.Fatalf("view local doc -o: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	snapBody, err := os.ReadFile(filepath.Join(snapDir, "report.md"))
+	if err != nil || !strings.Contains(string(snapBody), "remote item body") {
+		t.Fatalf("snapshot body mismatch: %q err=%v", string(snapBody), err)
+	}
+	snapAtt, err := os.ReadFile(filepath.Join(snapDir, "foo.txt"))
+	if err != nil || string(snapAtt) != "hello attachment" {
+		t.Fatalf("snapshot attachment mismatch: %q err=%v", string(snapAtt), err)
+	}
+
+	if code, _, stderr := run(env, "view", "--entity", "experiments", itemDoc); code != cli.ExitError || !strings.Contains(stderr, "entity mismatch") {
+		t.Fatalf("front matter/--entity conflict: code=%d stderr=%q", code, stderr)
+	}
+	if code, stdout, stderr := run(env, "view", "--entity", "items", bareDoc); code != cli.ExitOK || stdout != "remote item body\n" {
+		t.Fatalf("--entity must apply when front matter has none: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if code, _, stderr := run(env, "view", "--profile", "other", itemDoc); code != cli.ExitError || !strings.Contains(stderr, "profile mismatch") {
+		t.Fatalf("front matter profile must be honored: code=%d stderr=%q", code, stderr)
+	}
+	if code, _, stderr := run(env, "view", noID); code != cli.ExitError || !strings.Contains(stderr, "id is required") {
+		t.Fatalf("missing id: code=%d stderr=%q", code, stderr)
+	}
+	if code, _, stderr := run(env, "view", filepath.Join(work, "missing.md")); code != cli.ExitError || !strings.Contains(stderr, "document not found") {
+		t.Fatalf("missing doc: code=%d stderr=%q", code, stderr)
+	}
+	if w := f.writes(); len(w) != 0 {
+		t.Fatalf("view must never write remotely: %v", w)
+	}
+}

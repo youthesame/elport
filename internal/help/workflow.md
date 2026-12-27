@@ -18,7 +18,7 @@ elport push
 On a directory, these commands act on every document under it and print one line each. push, pull, fetch,
 status, and diff exit with 1 if any document failed.
 
-`local: clean` means the body is unchanged since the last sync. Attachments and front matter may still differ.
+`local: clean` means the body is unchanged since the last sync; local changes to attachments, metadata, tags, permissions, or format are reported separately by `status`.
 
 ## When the remote changed
 

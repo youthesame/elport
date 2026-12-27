@@ -161,7 +161,7 @@ npx skills add youthesame/elport
 | コマンド | 概要 |
 |---|---|
 | `list` | エンティティを一覧・検索します（`-q`、`--tag`、`--scope`、`--order`、`--all`、`--json`）。 |
-| `view <id>` | 本文を表示します。`-o <dir>` で添付込み保存、`--json` で生 JSON、`--attachment <name>` で添付 1 件を出力。 |
+| `view [<doc-or-id>]` | リモートのエンティティを読み取ります（ローカルドキュメント・ID・URL 指定可、省略時は `report.md`）。本文表示、`-o <dir>` で添付込み保存、`--json` で生 JSON、`--attachment <name>` で添付 1 件を出力。 |
 | `revisions [<doc-or-id>]` | 本文のリビジョン一覧を表示します。`--rev <id>` で 1 件の本文をそのまま出力。 |
 | `comments [<id>]` | リモートのコメントを端末に表示します。 |
 | `activity` | 作成数の日次ヒートマップを表示します（`--team` で著者別）。 |

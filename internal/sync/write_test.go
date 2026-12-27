@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/youthesame/elport/internal/client"
 	"github.com/youthesame/elport/internal/config"
 	"github.com/youthesame/elport/internal/frontmatter"
 	"github.com/youthesame/elport/internal/plan"
@@ -1797,6 +1798,163 @@ func TestPullKeepsRegeneratedLocalAttachmentAndSkipsNoopDocRewrite(t *testing.T)
 		}
 		if got, err := os.ReadFile(filepath.Join(dir, "fig.png.remote")); err != nil || !bytes.Equal(got, newBytes) {
 			t.Fatalf("fig.png.remote must hold upload #10 bytes: got=%q err=%v", got, err)
+		}
+	})
+}
+
+func TestStatusReportsMetadataTagsAndFormatSwitchWithoutCatalogCalls(t *testing.T) {
+	t.Run("edited_metadata_tags_and_format_switch", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		docPath := filepath.Join(dir, "report.md")
+		content := "---\nid: 50\nentity: experiments\nprofile: test\ntitle: New Title\ncategory: Analysis\nstatus: Done\nformat: markdown\ntags:\n- existing\n- alpha\n- alpha\n- beta\n---\n\nbody\n"
+		if err := os.WriteFile(docPath, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.Save("https://e.example", "experiments", "50", map[string]any{
+			"remote_base":  "<p>body</p>\n",
+			"local_base":   "body\n",
+			"meta_base":    map[string]any{"title": "Old Title", "category": "Synthesis", "status": "Running"},
+			"content_type": 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		api := newWriteFakeAPI()
+		api.entities["experiments/50"] = map[string]any{
+			"id":             50,
+			"title":          "Old Title",
+			"category":       1,
+			"category_title": "Synthesis",
+			"status":         2,
+			"status_title":   "Running",
+			"tags":           "existing|remote-only",
+			"content_type":   1,
+			"body":           "<p>body</p>\n",
+		}
+
+		var out, errBuf bytes.Buffer
+		summary, err := sync.Status(context.Background(), docPath, api, testConfig(), "", &out, &errBuf)
+		if err != nil {
+			t.Fatalf("Status failed: %v", err)
+		}
+		counts := api.callCountsSince(0)
+		if counts["categories"] != 0 || counts["statuses"] != 0 {
+			t.Fatalf("Status must not call categories or statuses APIs, got counts=%v", counts)
+		}
+		for _, want := range []string{
+			"format: html → markdown\n",
+			"metadata: title, category, status\n",
+			"tags +: alpha, beta\n",
+		} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("Status stdout missing %q:\n%s", want, out.String())
+			}
+		}
+		for _, want := range []string{"format switch", "metadata differs", "2 new tag(s)"} {
+			if !strings.Contains(summary, want) {
+				t.Errorf("Status summary %q missing %q", summary, want)
+			}
+		}
+		if summary == sync.UpToDate {
+			t.Fatalf("Status summary must not be up to date")
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		if err := sync.Diff(context.Background(), docPath, api, testConfig(), "", false, &out, &errBuf); err != nil {
+			t.Fatalf("Diff failed: %v", err)
+		}
+		if out.String() != "" {
+			t.Fatalf("Diff must stay body-only, got %q", out.String())
+		}
+	})
+
+	t.Run("new_entity_and_numeric_catalog_match_are_up_to_date", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		docPath := filepath.Join(dir, "report.md")
+		content := "---\nid: 51\nentity: experiments\nprofile: test\ntitle: Fresh Exp\ncategory: 1\nstatus: Running\ntags:\n- existing\n---\n\n"
+		if err := os.WriteFile(docPath, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := sync.MarkCreated("https://e.example", "experiments", 51, false, docPath, 1); err != nil {
+			t.Fatal(err)
+		}
+		api := newWriteFakeAPI()
+		api.entities["experiments/51"] = map[string]any{
+			"id":             51,
+			"title":          "Fresh Exp",
+			"category":       json.Number("1"),
+			"category_title": "Synthesis",
+			"status":         json.Number("2"),
+			"status_title":   "Running",
+			"tags":           "existing",
+			"content_type":   1,
+			"body":           "",
+		}
+
+		var out, errBuf bytes.Buffer
+		summary, err := sync.Status(context.Background(), docPath, api, testConfig(), "", &out, &errBuf)
+		if err != nil {
+			t.Fatalf("Status failed: %v", err)
+		}
+		if summary != sync.UpToDate {
+			t.Fatalf("Status summary = %q, want %q\nstdout:\n%s", summary, sync.UpToDate, out.String())
+		}
+		for _, forbidden := range []string{"metadata:", "tags +:"} {
+			if strings.Contains(out.String(), forbidden) {
+				t.Errorf("Status stdout unexpectedly contained %q:\n%s", forbidden, out.String())
+			}
+		}
+	})
+
+	t.Run("offline_with_base_and_unpushed_no_id", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		docPath := filepath.Join(dir, "synced.md")
+		if err := os.WriteFile(docPath, []byte("---\nid: 52\nentity: experiments\nprofile: test\ntitle: Edited Offline\n---\n\nsame\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.Save("https://e.example", "experiments", "52", map[string]any{
+			"remote_base":  "same\n",
+			"local_base":   "same\n",
+			"meta_base":    map[string]any{"title": "Original"},
+			"content_type": 2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		api := newWriteFakeAPI()
+		api.getErr = client.ConnectionError{Root: "https://e.example", Err: errors.New("offline")}
+
+		var out, errBuf bytes.Buffer
+		summary, err := sync.Status(context.Background(), docPath, api, testConfig(), "", &out, &errBuf)
+		if err != nil {
+			t.Fatalf("offline Status failed: %v", err)
+		}
+		if summary != "remote unavailable (offline?)" {
+			t.Fatalf("offline summary = %q, want remote unavailable (offline?)", summary)
+		}
+		if !strings.Contains(out.String(), "metadata: title\n") {
+			t.Fatalf("offline Status should report edited metadata from meta_base:\n%s", out.String())
+		}
+
+		draftPath := filepath.Join(dir, "draft.md")
+		if err := os.WriteFile(draftPath, []byte("---\ntitle: Draft\ncategory: Synthesis\ntags:\n- newtag\n---\n\nhello\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		errBuf.Reset()
+		summary, err = sync.Status(context.Background(), draftPath, api, testConfig(), "", &out, &errBuf)
+		if err != nil {
+			t.Fatalf("unpushed Status failed: %v", err)
+		}
+		if summary != "not pushed yet" {
+			t.Fatalf("unpushed summary = %q, want not pushed yet", summary)
+		}
+		for _, forbidden := range []string{"metadata:", "tags +:"} {
+			if strings.Contains(out.String(), forbidden) {
+				t.Errorf("unpushed Status unexpectedly contained %q:\n%s", forbidden, out.String())
+			}
 		}
 	})
 }

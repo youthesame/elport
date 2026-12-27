@@ -448,6 +448,24 @@ func TestCLINewOfflineStatusNoFalseTitleDiff(t *testing.T) {
 	if strings.Contains(statusOut, "metadata: title") {
 		t.Fatalf("offline status immediately after new must not report metadata: title:\n%s", statusOut)
 	}
+
+	raw, err := os.ReadFile(outDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renamed := strings.Replace(string(raw), "title: Fresh Assay", "title: Renamed Assay", 1)
+	if err := os.WriteFile(outDoc, []byte(renamed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = cli.RunWithEnv(context.Background(), []string{"status", outDoc}, nil, &out, &errBuf, env)
+	if code != cli.ExitOK {
+		t.Fatalf("offline status after title edit failed (code=%d): stderr=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "metadata: title") {
+		t.Fatalf("offline status after editing title should report metadata: title, got:\n%s", out.String())
+	}
 }
 
 func TestCLIClonePreservesConcurrentEditOnFailure(t *testing.T) {

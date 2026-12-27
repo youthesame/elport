@@ -63,6 +63,8 @@ func TestRunHelpAndVersion(t *testing.T) {
 		{[]string{"push", "--help"}, "--dry-run"},
 		{[]string{"comment", "--help"}, "[doc] <text>"},
 		{[]string{"clone", "--help"}, "[ID_OR_URL | --all ROOT]"},
+		{[]string{"view", "--help"}, "[doc-or-id-or-url]"},
+		{[]string{"list", "--help"}, `author:"Name"`},
 	} {
 		out.Reset()
 		errBuf.Reset()
@@ -95,7 +97,7 @@ func TestParseUsageErrorsReturnExit2(t *testing.T) {
 		{"comment"},
 		{"comment", "a", "b", "c"},
 		{"new"},
-		{"view"},
+		{"view", "1", "2"},
 		{"profile", "delete"},
 	}
 	for _, args := range cases {
