@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/youthesame/elport/internal/config"
 	"github.com/youthesame/elport/internal/frontmatter"
@@ -51,6 +52,7 @@ type writeFakeAPI struct {
 	onCreate       func()
 	onUpload       func(entity string, eid int, name string)
 	failGetOnce    bool
+	getErr         error
 	failUploadOnce bool
 	failPatchOnce  bool
 	failVerifyOnce bool
@@ -87,6 +89,9 @@ func (f *writeFakeAPI) Get(_ context.Context, entity string, eid int) (map[strin
 	f.calls = append(f.calls, fmt.Sprintf("get:%s/%d", entity, eid))
 	if f.onGet != nil {
 		f.onGet(entity, eid)
+	}
+	if f.getErr != nil {
+		return nil, f.getErr
 	}
 	if f.failGetOnce {
 		f.failGetOnce = false
@@ -957,6 +962,36 @@ func TestFirstPushRefusesOverwritingConcurrentLocalEdit(t *testing.T) {
 	if len(api.patches) != 0 {
 		t.Fatalf("push must stop before sending a body: %v", api.patches)
 	}
+
+	api.onCreate = nil
+	out.Reset()
+	errBuf.Reset()
+	_, err = sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{WorkDir: dir}, &out, &errBuf)
+	if err == nil || !strings.Contains(err.Error(), "restore 'id: 42'") {
+		t.Fatalf("subsequent push without id must be caught by CheckTrackedPath, got: %v", err)
+	}
+	if len(api.created) != 1 {
+		t.Fatalf("second push without id created a duplicate entity: created=%v", api.created)
+	}
+
+	if err := os.WriteFile(docPath, []byte("---\nid: 42\ntitle: New\n---\n\nconcurrent editor save\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+		t.Fatalf("recovery push after restoring id failed: %v", err)
+	}
+	if got := api.entities["experiments/42"]["body"]; !strings.Contains(fmt.Sprint(got), "concurrent editor save") {
+		t.Fatalf("recovery push did not send concurrent edit: %v", got)
+	}
+	saved, err := state.Load("https://e.example", "experiments", "42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, pending := saved["pending_create"]; pending {
+		t.Fatalf("pending_create should be cleared after recovery push: %v", saved)
+	}
 }
 
 func TestNewDocumentsAndConflictSidecarsDefaultTo0600(t *testing.T) {
@@ -1277,4 +1312,491 @@ func TestPushUnknownCatalogValueListsAvailableEntries(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPullAndFetchVerifyAttachmentSHA256(t *testing.T) {
+	setIsolatedHome(t)
+	dir := t.TempDir()
+	docPath := filepath.Join(dir, "report.md")
+	initialDoc := "---\nid: 33\nentity: experiments\nprofile: test\n---\n\nold\n"
+	if err := os.WriteFile(docPath, []byte(initialDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Save("https://e.example", "experiments", "33", map[string]any{
+		"remote_base": "old\n",
+		"local_base":  "old\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	expected := []byte("expected-bytes")
+	sum := sha256.Sum256(expected)
+	uploadEntry := map[string]any{
+		"id":             json.Number("201"),
+		"real_name":      "data.csv",
+		"long_name":      "ab/201-data.csv",
+		"storage":        1,
+		"hash_algorithm": "sha256",
+		"hash":           hex.EncodeToString(sum[:]),
+	}
+	api := newWriteFakeAPI()
+	api.downloads[201] = []byte("corrupted-bytes")
+	api.uploads["experiments/33"] = []map[string]any{uploadEntry}
+	api.entities["experiments/33"] = map[string]any{
+		"id":           json.Number("33"),
+		"content_type": 2,
+		"body":         "updated [d](app/download.php?f=ab/201-data.csv&name=data.csv&storage=1)\n",
+		"uploads":      []any{uploadEntry},
+	}
+
+	var out, errBuf bytes.Buffer
+	_, err := sync.Pull(context.Background(), docPath, api, testConfig(), "", &out, &errBuf)
+	if err == nil || !strings.Contains(err.Error(), "failed SHA-256 verification") {
+		t.Fatalf("Pull must fail on corrupted attachment SHA-256, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "data.csv")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Pull must not write corrupted attachment to disk, statErr=%v", statErr)
+	}
+	if got, _ := os.ReadFile(docPath); string(got) != initialDoc {
+		t.Fatalf("Pull must not rewrite document after SHA-256 failure: %q", got)
+	}
+	if saved, _ := state.Load("https://e.example", "experiments", "33"); saved["remote_base"] != "old\n" {
+		t.Fatalf("Pull must not advance saved base after SHA-256 failure: %v", saved)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	_, err = sync.Fetch(context.Background(), docPath, api, testConfig(), "", &out, &errBuf)
+	if err == nil || !strings.Contains(err.Error(), "failed SHA-256 verification") {
+		t.Fatalf("Fetch must fail on corrupted attachment SHA-256, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "data.csv")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Fetch must not write corrupted attachment to disk, statErr=%v", statErr)
+	}
+}
+
+func TestPullAndFetchRejectDocumentAndSidecarAttachmentCollisions(t *testing.T) {
+	t.Run("normal_pull_and_fetch_reject_doc_name_collision", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		docPath := filepath.Join(dir, "report.md")
+		initialDoc := "---\nid: 34\nentity: experiments\nprofile: test\n---\n\nold\n"
+		if err := os.WriteFile(docPath, []byte(initialDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.Save("https://e.example", "experiments", "34", map[string]any{
+			"remote_base": "old\n",
+			"local_base":  "old\n",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		plainAtt := []byte("plain markdown attachment without elport front matter\n")
+		sum := sha256.Sum256(plainAtt)
+		uploadEntry := map[string]any{
+			"id":             json.Number("202"),
+			"real_name":      "report.md",
+			"long_name":      "ab/202-report.md",
+			"storage":        1,
+			"hash_algorithm": "sha256",
+			"hash":           hex.EncodeToString(sum[:]),
+		}
+		api := newWriteFakeAPI()
+		api.downloads[202] = plainAtt
+		api.uploads["experiments/34"] = []map[string]any{uploadEntry}
+		api.entities["experiments/34"] = map[string]any{
+			"id":           json.Number("34"),
+			"content_type": 2,
+			"body":         "see [att](app/download.php?f=ab/202-report.md&name=report.md&storage=1)\n",
+			"uploads":      []any{uploadEntry},
+		}
+
+		var out, errBuf bytes.Buffer
+		_, err := sync.Pull(context.Background(), docPath, api, testConfig(), "", &out, &errBuf)
+		if err == nil || !strings.Contains(err.Error(), "document filename conflicts with attachment: report.md") {
+			t.Fatalf("Pull must reject attachment colliding with docPath, got: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, "report.md.remote")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("Pull must not write report.md.remote on collision, statErr=%v", statErr)
+		}
+		if got, _ := os.ReadFile(docPath); string(got) != initialDoc {
+			t.Fatalf("Pull must not overwrite docPath on collision: %q", got)
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		_, err = sync.Fetch(context.Background(), docPath, api, testConfig(), "", &out, &errBuf)
+		if err == nil || !strings.Contains(err.Error(), "document filename conflicts with attachment: report.md") {
+			t.Fatalf("Fetch must reject attachment colliding with docPath, got: %v", err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, "report.md.remote")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("Fetch must not write report.md.remote on collision, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("no_base_conflict_and_sidecar_name_collision_rejected_in_pull", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		docPath := filepath.Join(dir, "report.md")
+		if err := os.WriteFile(docPath, []byte("---\nid: 35\nentity: experiments\nprofile: test\n---\n\nlocal unsynced\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		plainAtt := []byte("plain attachment\n")
+		sum := sha256.Sum256(plainAtt)
+		uploadEntry := map[string]any{
+			"id":             json.Number("203"),
+			"real_name":      "report.md",
+			"long_name":      "ab/203-report.md",
+			"storage":        1,
+			"hash_algorithm": "sha256",
+			"hash":           hex.EncodeToString(sum[:]),
+		}
+		api := newWriteFakeAPI()
+		api.downloads[203] = plainAtt
+		api.uploads["experiments/35"] = []map[string]any{uploadEntry}
+		api.entities["experiments/35"] = map[string]any{
+			"id":           json.Number("35"),
+			"content_type": 2,
+			"body":         "remote [att](app/download.php?f=ab/203-report.md&name=report.md&storage=1)\n",
+			"uploads":      []any{uploadEntry},
+		}
+
+		var out, errBuf bytes.Buffer
+		_, err := sync.Pull(context.Background(), docPath, api, testConfig(), "", &out, &errBuf)
+		if err == nil || !strings.Contains(err.Error(), "document filename conflicts with attachment: report.md") {
+			t.Fatalf("noBaseConflict Pull must reject attachment colliding with docPath, got: %v", err)
+		}
+		if _, statErr := os.Stat(sync.SidecarPath(docPath)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("noBaseConflict Pull must not write sidecar on collision, statErr=%v", statErr)
+		}
+
+		doc2 := filepath.Join(dir, "other.md")
+		if err := os.WriteFile(doc2, []byte("---\nid: 36\nentity: experiments\nprofile: test\n---\n\nold\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.Save("https://e.example", "experiments", "36", map[string]any{
+			"remote_base": "old\n",
+			"local_base":  "old\n",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sidecarEntry := map[string]any{
+			"id":             json.Number("204"),
+			"real_name":      "other.remote.md",
+			"long_name":      "ab/204-other.remote.md",
+			"storage":        1,
+			"hash_algorithm": "sha256",
+			"hash":           hex.EncodeToString(sum[:]),
+		}
+		api.downloads[204] = plainAtt
+		api.uploads["experiments/36"] = []map[string]any{sidecarEntry}
+		api.entities["experiments/36"] = map[string]any{
+			"id":           json.Number("36"),
+			"content_type": 2,
+			"body":         "remote [att](app/download.php?f=ab/204-other.remote.md&name=other.remote.md&storage=1)\n",
+			"uploads":      []any{sidecarEntry},
+		}
+		out.Reset()
+		errBuf.Reset()
+		_, err = sync.Pull(context.Background(), doc2, api, testConfig(), "", &out, &errBuf)
+		if err == nil || !strings.Contains(err.Error(), "sidecar conflicts with attachment: other.remote.md") {
+			t.Fatalf("Pull must reject attachment colliding with sidecar path, got: %v", err)
+		}
+	})
+}
+
+func TestPullKeepsRegeneratedLocalAttachmentAndSkipsNoopDocRewrite(t *testing.T) {
+	t.Run("regenerated_local_attachment_kept_when_remote_unchanged", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		figPath := filepath.Join(dir, "fig1.png")
+		if err := os.WriteFile(figPath, []byte("old-fig-v1"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := filepath.Join(dir, "report.md")
+		if err := os.WriteFile(docPath, []byte("---\ntitle: Regen\nformat: markdown\n---\n\n![fig](fig1.png)\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		api := newWriteFakeAPI()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("Push failed: %v", err)
+		}
+
+		if err := os.WriteFile(figPath, []byte("regenerated-fig-v2"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		start := len(api.calls)
+		out.Reset()
+		errBuf.Reset()
+		summary, err := sync.Pull(context.Background(), docPath, api, testConfig(), "", &out, &errBuf)
+		if err != nil {
+			t.Fatalf("Pull failed on regenerated local attachment when remote unchanged: %v", err)
+		}
+		if summary != sync.UpToDate {
+			t.Fatalf("summary = %q, want %q", summary, sync.UpToDate)
+		}
+		if got, _ := os.ReadFile(figPath); string(got) != "regenerated-fig-v2" {
+			t.Fatalf("regenerated local attachment was overwritten: %q", got)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, "fig1.png.remote")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("unexpected fig1.png.remote conflict file created: %v", statErr)
+		}
+		if got := api.callCountsSince(start)["download"]; got != 0 {
+			t.Fatalf("Pull on unchanged remote with existing local attachment downloaded %d times, want 0", got)
+		}
+
+		if err := os.Remove(figPath); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		errBuf.Reset()
+		if _, err := sync.Pull(context.Background(), docPath, api, testConfig(), "", &out, &errBuf); err != nil {
+			t.Fatalf("Pull failed when restoring deleted attachment: %v", err)
+		}
+		if got, err := os.ReadFile(figPath); err != nil || string(got) != "old-fig-v1" {
+			t.Fatalf("deleted attachment was not restored: got=%q err=%v", got, err)
+		}
+
+		if err := os.Remove(figPath); err != nil {
+			t.Fatal(err)
+		}
+		targetOutside := filepath.Join(t.TempDir(), "outside.png")
+		if err := os.WriteFile(targetOutside, []byte("outside"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetOutside, figPath); err == nil {
+			out.Reset()
+			errBuf.Reset()
+			if _, err := sync.Pull(context.Background(), docPath, api, testConfig(), "", &out, &errBuf); err == nil || !strings.Contains(err.Error(), "unsafe attachment destination") {
+				t.Fatalf("expected unsafe attachment destination error on symlink during no-op pull, got %v", err)
+			}
+		}
+	})
+
+	t.Run("noop_pull_does_not_rewrite_doc_or_bump_mtime", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		docPath := filepath.Join(dir, "report.md")
+		rawDoc := "---\r\n# yaml comment to preserve\r\nid: 37\r\nentity: experiments\r\nprofile: test\r\ntitle: Keep\r\ntags:\r\n- ' beta '\r\n- alpha\r\n- ~\r\n---\r\n\r\nsame body\r\n"
+		if err := os.WriteFile(docPath, []byte(rawDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		past := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+		if err := os.Chtimes(docPath, past, past); err != nil {
+			t.Fatal(err)
+		}
+		beforeInfo, err := os.Stat(docPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := state.Save("https://e.example", "experiments", "37", map[string]any{
+			"remote_base":  "same body\n",
+			"local_base":   "same body\n",
+			"meta_base":    map[string]any{"title": "Keep"},
+			"content_type": 2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		api := newWriteFakeAPI()
+		api.entities["experiments/37"] = map[string]any{
+			"id":           37,
+			"title":        "Keep",
+			"tags":         "alpha|beta",
+			"body":         "same body\n",
+			"content_type": 2,
+		}
+
+		var out, errBuf bytes.Buffer
+		summary, err := sync.Pull(context.Background(), docPath, api, testConfig(), "", &out, &errBuf)
+		if err != nil {
+			t.Fatalf("no-op Pull failed: %v", err)
+		}
+		if summary != sync.UpToDate {
+			t.Fatalf("summary = %q, want %q", summary, sync.UpToDate)
+		}
+		gotBytes, err := os.ReadFile(docPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotBytes) != rawDoc {
+			t.Fatalf("no-op Pull modified document bytes:\ngot:  %q\nwant: %q", string(gotBytes), rawDoc)
+		}
+		afterInfo, err := os.Stat(docPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
+			t.Fatalf("no-op Pull bumped mtime: before=%v after=%v", beforeInfo.ModTime(), afterInfo.ModTime())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		statusSummary, err := sync.Status(context.Background(), docPath, api, testConfig(), "", &out, &errBuf)
+		if err != nil || statusSummary != sync.UpToDate || strings.Contains(out.String(), "tags +:") {
+			t.Fatalf("status with padded/null tags: summary=%q err=%v stdout=\n%s", statusSummary, err, out.String())
+		}
+	})
+
+	t.Run("noop_pull_detects_mid_pull_doc_edit_or_delete", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		docPath := filepath.Join(dir, "report.md")
+		if err := os.WriteFile(docPath, []byte("---\nid: 38\nentity: experiments\nprofile: test\ntitle: Same\n---\n\nsame body\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.Save("https://e.example", "experiments", "38", map[string]any{
+			"remote_base":  "same body\n",
+			"local_base":   "same body\n",
+			"meta_base":    map[string]any{"title": "Same"},
+			"content_type": 2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		api := newWriteFakeAPI()
+		api.entities["experiments/38"] = map[string]any{
+			"id":           38,
+			"title":        "Same",
+			"body":         "same body\n",
+			"content_type": 2,
+		}
+		api.onGet = func(_ string, _ int) {
+			_ = os.WriteFile(docPath, []byte("---\nid: 38\nentity: experiments\nprofile: test\ntitle: Same\n---\n\nmid-pull edit\n"), 0o644)
+		}
+
+		var out, errBuf bytes.Buffer
+		_, err := sync.Pull(context.Background(), docPath, api, testConfig(), "", &out, &errBuf)
+		if err == nil || !strings.Contains(err.Error(), "local document changed during pull") {
+			t.Fatalf("no-op Pull must fail when docPath changes mid-pull, got: %v", err)
+		}
+	})
+
+	t.Run("repro_a_subdirectory_regenerated_with_unrelated_root_basename_triggers_conflict", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "figs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		subPath := filepath.Join(dir, "figs", "data.csv")
+		if err := os.WriteFile(subPath, []byte("original,1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		docPath := filepath.Join(dir, "report.md")
+		if err := os.WriteFile(docPath, []byte("---\ntitle: Subdir\nformat: markdown\n---\n\n[d](figs/data.csv)\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		api := newWriteFakeAPI()
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{WorkDir: dir}, &out, &errBuf); err != nil {
+			t.Fatalf("Push failed: %v", err)
+		}
+		pushedDoc, err := os.ReadFile(docPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(subPath, []byte("regenerated,2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rootPath := filepath.Join(dir, "data.csv")
+		if err := os.WriteFile(rootPath, []byte("unrelated,999\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		_, err = sync.Pull(context.Background(), docPath, api, testConfig(), "", &out, &errBuf)
+		if err == nil || !strings.Contains(err.Error(), "attachment conflicts written to: data.csv.remote") {
+			t.Fatalf("Pull must detect attachment conflict when reverse-transclusion falls back to basename, got: %v", err)
+		}
+		if got, _ := os.ReadFile(docPath); string(got) != string(pushedDoc) {
+			t.Fatalf("Pull must not rewrite report.md to point at unrelated root data.csv:\ngot:  %q\nwant: %q", string(got), string(pushedDoc))
+		}
+		if got, _ := os.ReadFile(rootPath); string(got) != "unrelated,999\n" {
+			t.Fatalf("Pull must not overwrite unrelated root data.csv: %q", got)
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "data.csv.remote")); err != nil || string(got) != "original,1\n" {
+			t.Fatalf("data.csv.remote missing or wrong content: got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("repro_b_deleted_older_duplicate_after_fetch_triggers_conflict", func(t *testing.T) {
+		setIsolatedHome(t)
+		dir := t.TempDir()
+		oldBytes := []byte("old-upload-5")
+		newBytes := []byte("new-upload-10")
+		oldSum := sha256.Sum256(oldBytes)
+		newSum := sha256.Sum256(newBytes)
+		upOld := map[string]any{
+			"id":             json.Number("5"),
+			"real_name":      "fig.png",
+			"long_name":      "aa/5-fig.png",
+			"storage":        1,
+			"hash_algorithm": "sha256",
+			"hash":           hex.EncodeToString(oldSum[:]),
+		}
+		upNew := map[string]any{
+			"id":             json.Number("10"),
+			"real_name":      "fig.png",
+			"long_name":      "bb/10-fig.png",
+			"storage":        1,
+			"hash_algorithm": "sha256",
+			"hash":           hex.EncodeToString(newSum[:]),
+		}
+
+		remoteBody := "![f](https://e.example/app/download.php?f=bb%2F10-fig.png&name=fig.png&storage=1)\n"
+		docPath := filepath.Join(dir, "report.md")
+		initialDoc := "---\nid: 39\nentity: experiments\nprofile: test\n---\n\n![f](fig-10.png)\n"
+		if err := os.WriteFile(docPath, []byte(initialDoc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "fig-10.png"), newBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.Save("https://e.example", "experiments", "39", map[string]any{
+			"remote_base":  remoteBody,
+			"local_base":   "![f](fig-10.png)\n",
+			"content_type": 2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		api := newWriteFakeAPI()
+		api.downloads[5] = oldBytes
+		api.downloads[10] = newBytes
+		api.uploads["experiments/39"] = []map[string]any{upOld, upNew}
+		api.entities["experiments/39"] = map[string]any{
+			"id":           json.Number("39"),
+			"content_type": 2,
+			"body":         remoteBody,
+			"uploads":      []any{upOld, upNew},
+		}
+
+		var out, errBuf bytes.Buffer
+		if _, err := sync.Fetch(context.Background(), docPath, api, testConfig(), "", &out, &errBuf); err != nil {
+			t.Fatalf("Fetch failed: %v", err)
+		}
+
+		api.uploads["experiments/39"] = []map[string]any{upNew}
+		api.entities["experiments/39"]["uploads"] = []any{upNew}
+
+		out.Reset()
+		errBuf.Reset()
+		_, err := sync.Pull(context.Background(), docPath, api, testConfig(), "", &out, &errBuf)
+		if err == nil || !strings.Contains(err.Error(), "attachment conflicts written to: fig.png.remote") {
+			t.Fatalf("Pull must detect conflict when deleted duplicate renames #10 to fig.png over stale fig.png, got: %v", err)
+		}
+		if got, _ := os.ReadFile(docPath); string(got) != initialDoc {
+			t.Fatalf("Pull must not rewrite report.md to point at stale fig.png:\ngot:  %q\nwant: %q", string(got), initialDoc)
+		}
+		if got, _ := os.ReadFile(filepath.Join(dir, "fig.png")); !bytes.Equal(got, oldBytes) {
+			t.Fatalf("Pull must not overwrite existing fig.png: %q", got)
+		}
+		if got, err := os.ReadFile(filepath.Join(dir, "fig.png.remote")); err != nil || !bytes.Equal(got, newBytes) {
+			t.Fatalf("fig.png.remote must hold upload #10 bytes: got=%q err=%v", got, err)
+		}
+	})
 }

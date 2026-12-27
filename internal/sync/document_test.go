@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/youthesame/elport/internal/state"
 	"github.com/youthesame/elport/internal/sync"
@@ -107,6 +108,146 @@ func TestPushDocumentExposesCreatedIDWhenALaterStepFails(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(docPath); !strings.Contains(string(got), "id: 42") {
 		t.Fatalf("id must be written to the Document: %q", got)
+	}
+}
+
+func TestPushDocumentRefusesConcurrentModificationBeforeLock(t *testing.T) {
+	setIsolatedHome(t)
+	dir := t.TempDir()
+	docPath := filepath.Join(dir, "report.md")
+	initial := "---\nid: 23\nentity: experiments\nprofile: test\n---\n\nv1\n"
+	if err := os.WriteFile(docPath, []byte(initial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Save("https://e.example", "experiments", "23", map[string]any{
+		"remote_base": "v1\n",
+		"local_base":  "v1\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := sync.ReadDocument(docPath, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unlock, err := state.Lock("https://e.example", "experiments", "23")
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := newWriteFakeAPI()
+	api.entities["experiments/23"] = map[string]any{"body": "v2-from-pull\n", "content_type": 2, "userid": 1, "team": 7}
+
+	errCh := make(chan error, 1)
+	go func() {
+		var out, errBuf bytes.Buffer
+		_, perr := sync.PushDocument(context.Background(), doc, api, testConfig(), sync.PushOptions{WorkDir: dir}, &out, &errBuf)
+		errCh <- perr
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	updated := "---\nid: 23\nentity: experiments\nprofile: test\n---\n\nv2-from-pull\n"
+	if err := os.WriteFile(docPath, []byte(updated), 0o644); err != nil {
+		unlock()
+		t.Fatal(err)
+	}
+	unlock()
+
+	pushErr := <-errCh
+	if pushErr == nil || !strings.Contains(pushErr.Error(), "local document changed during push") {
+		t.Fatalf("expected post-lock local document changed error, got: %v", pushErr)
+	}
+	if len(api.calls) != 0 {
+		t.Fatalf("PushDocument must fail before any API calls when local file changed, got calls=%v", api.calls)
+	}
+	if got, _ := os.ReadFile(docPath); string(got) != updated {
+		t.Fatalf("concurrent update to docPath was overwritten: %q", got)
+	}
+}
+
+func TestDuplicateHiddenUploadsAreAlwaysBlocked(t *testing.T) {
+	setIsolatedHome(t)
+	dir := t.TempDir()
+	docPath := filepath.Join(dir, "report.md")
+	if err := os.WriteFile(docPath, []byte("---\nid: 31\nentity: experiments\nprofile: test\n---\n\nold\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Save("https://e.example", "experiments", "31", map[string]any{
+		"remote_base": "old\n",
+		"local_base":  "old\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	synthetic := transclude.Upload{ID: 12, RealName: ".env", ElportName: "-12.env"}
+	if !sync.IsHiddenUpload(synthetic) {
+		t.Fatalf("IsHiddenUpload must treat pre-disambiguation dot-prefixed RealName as hidden: %+v", synthetic)
+	}
+
+	named := transclude.NameUploads([]transclude.Upload{
+		{ID: 11, RealName: ".env", LongName: "aa/11.env", Storage: 1},
+		{ID: 12, RealName: ".env", LongName: "bb/12.env", Storage: 1},
+		{ID: 13, RealName: "ok.txt", LongName: "cc/13.txt", Storage: 1},
+	})
+	rev := sync.ReversibleUploads(named)
+	if len(rev) != 1 || rev[0].ID != 13 {
+		t.Fatalf("ReversibleUploads must exclude duplicate hidden uploads, got %+v", rev)
+	}
+
+	api := newWriteFakeAPI()
+	env1 := []byte("SECRET=1\n")
+	env2 := []byte("SECRET=2\n")
+	okBytes := []byte("hello\n")
+	api.downloads[11] = env1
+	api.downloads[12] = env2
+	api.downloads[13] = okBytes
+	upEntries := []map[string]any{
+		{"id": 11, "real_name": ".env", "long_name": "aa/11.env", "storage": 1, "hash_algorithm": "sha256", "hash": sha256Extra(env1)["hash"]},
+		{"id": 12, "real_name": ".env", "long_name": "bb/12.env", "storage": 1, "hash_algorithm": "sha256", "hash": sha256Extra(env2)["hash"]},
+		{"id": 13, "real_name": "ok.txt", "long_name": "cc/13.txt", "storage": 1, "hash_algorithm": "sha256", "hash": sha256Extra(okBytes)["hash"]},
+	}
+	api.uploads["experiments/31"] = upEntries
+	api.entities["experiments/31"] = map[string]any{
+		"id":           31,
+		"content_type": 2,
+		"body":         "[e1](app/download.php?f=aa/11.env&name=.env&storage=1) [e2](app/download.php?f=bb/12.env&name=.env&storage=1) [ok](app/download.php?f=cc/13.txt&name=ok.txt&storage=1)\n",
+		"uploads":      []any{upEntries[0], upEntries[1], upEntries[2]},
+	}
+
+	remote := &sync.Remote{API: api, Entity: "experiments", ID: 31, BaseURL: "https://e.example"}
+	placeDir := t.TempDir()
+	var errBuf bytes.Buffer
+	if _, err := sync.PlaceAttachments(context.Background(), placeDir, remote, append([]transclude.Upload{synthetic}, named...), ".remote", &errBuf); err != nil {
+		t.Fatalf("PlaceAttachments: %v", err)
+	}
+	for _, forbidden := range []string{".env", ".env-12", "-12.env"} {
+		if _, err := os.Stat(filepath.Join(placeDir, forbidden)); !os.IsNotExist(err) {
+			t.Fatalf("PlaceAttachments must not write hidden file %s", forbidden)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(placeDir, "ok.txt")); err != nil {
+		t.Fatalf("PlaceAttachments did not write ok.txt: %v", err)
+	}
+
+	var out bytes.Buffer
+	errBuf.Reset()
+	if _, err := sync.Pull(context.Background(), docPath, api, testConfig(), "", &out, &errBuf); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	for _, forbidden := range []string{".env", ".env-12", "-12.env"} {
+		if _, err := os.Stat(filepath.Join(dir, forbidden)); !os.IsNotExist(err) {
+			t.Fatalf("Pull must not write hidden file %s", forbidden)
+		}
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if _, err := sync.Fetch(context.Background(), docPath, api, testConfig(), "", &out, &errBuf); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	for _, forbidden := range []string{".env", ".env-12", "-12.env"} {
+		if _, err := os.Stat(filepath.Join(dir, forbidden)); !os.IsNotExist(err) {
+			t.Fatalf("Fetch must not write hidden file %s", forbidden)
+		}
 	}
 }
 

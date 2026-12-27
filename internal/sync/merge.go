@@ -153,7 +153,7 @@ func raiseConflict(
 
 	sidecar := SidecarPath(docPath)
 	baseSidecar := BaseSidecarPath(docPath)
-	if err := rejectSidecarAttachmentCollisions(used, []string{sidecar, baseSidecar}); err != nil {
+	if err := rejectSidecarAttachmentCollisions(used, docPath, sidecar, baseSidecar); err != nil {
 		return err
 	}
 	suffixed := make([]suffixedUpload, 0, len(remoteUsed)+len(baseOnly))

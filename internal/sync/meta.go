@@ -219,20 +219,27 @@ func metaTags(meta frontmatter.Meta) []string {
 	if !ok || raw == nil {
 		return nil
 	}
+	var out []string
+	add := func(s string) {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
 	switch v := raw.(type) {
 	case []string:
-		out := make([]string, len(v))
-		copy(out, v)
-		return out
-	case []any:
-		out := make([]string, 0, len(v))
 		for _, item := range v {
-			out = append(out, fmt.Sprint(item))
+			add(item)
 		}
-		return out
+	case []any:
+		for _, item := range v {
+			if item != nil {
+				add(fmt.Sprint(item))
+			}
+		}
 	default:
-		return []string{fmt.Sprint(v)}
+		add(fmt.Sprint(v))
 	}
+	return out
 }
 
 func mergeMeta(meta frontmatter.Meta, base map[string]any, remoteDoc map[string]any) (frontmatter.Meta, map[string]any) {
@@ -262,12 +269,14 @@ func mergeMeta(meta frontmatter.Meta, base map[string]any, remoteDoc map[string]
 	}
 	if _, hasTags := remoteDoc["tags"]; hasTags {
 		union := remoteTags(remoteDoc)
+		localSet := map[string]bool{}
 		for _, t := range metaTags(meta) {
+			localSet[t] = true
 			union[t] = true
 		}
 		if len(union) == 0 {
 			merged.Delete("tags")
-		} else {
+		} else if !meta.Has("tags") || len(localSet) != len(union) {
 			sorted := make([]string, 0, len(union))
 			for t := range union {
 				sorted = append(sorted, t)
@@ -444,6 +453,62 @@ func mapEqual(a, b map[string]any) bool {
 		}
 	}
 	return true
+}
+
+func newMetaTags(meta frontmatter.Meta, remoteDoc map[string]any) []string {
+	existing := remoteTags(remoteDoc)
+	var out []string
+	for _, tag := range metaTags(meta) {
+		if tag != "" && !existing[tag] {
+			out = append(out, tag)
+			existing[tag] = true
+		}
+	}
+	return out
+}
+
+func metaFieldMatchesRemote(key string, val, resolved any, remoteDoc, rm map[string]any) bool {
+	switch key {
+	case "category", "status":
+		if resolved != nil {
+			if remoteValEqual(remoteDoc[key], resolved) {
+				return true
+			}
+		} else {
+			if isAllASCIIDigits(fmt.Sprint(val)) {
+				if n, ok := anyToInt(val); ok && remoteValEqual(remoteDoc[key], n) {
+					return true
+				}
+			}
+			if remoteValEqual(remoteDoc[key], val) {
+				return true
+			}
+		}
+		return rm[key] != nil && SameMeta(rm[key], val)
+	default:
+		if resolved != nil {
+			return remoteValEqual(remoteDoc[key], resolved)
+		}
+		return remoteValEqual(remoteDoc[key], fmt.Sprint(val))
+	}
+}
+
+func diffMetaKeys(edited, resolved, remoteDoc, rm map[string]any, online bool) []string {
+	var diffs []string
+	for _, key := range []string{"title", "category", "status"} {
+		val, ok := edited[key]
+		if !ok || val == nil {
+			continue
+		}
+		if key == "title" && strField(edited, key) == "" {
+			continue
+		}
+		if online && metaFieldMatchesRemote(key, val, resolved[key], remoteDoc, rm) {
+			continue
+		}
+		diffs = append(diffs, key)
+	}
+	return diffs
 }
 
 func remoteValEqual(remoteVal, payloadVal any) bool {

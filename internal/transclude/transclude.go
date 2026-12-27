@@ -1112,6 +1112,9 @@ func NameUploads(uploads []Upload) []Upload {
 		for taken[Fold(name)] {
 			ext := filepath.Ext(name)
 			stem := strings.TrimSuffix(name, ext)
+			if stem == "" || strings.Trim(stem, ".") == "" {
+				stem, ext = name, ""
+			}
 			name = fmt.Sprintf("%s-%d%s", stem, out[idx].ID, ext)
 		}
 		taken[Fold(name)] = true

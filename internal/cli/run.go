@@ -328,6 +328,21 @@ func resolveClient(data *config.Data, profile, metaProfile string, stderr io.Wri
 	return name, c, nil
 }
 
+func configuredEntity(explicit string, data *config.Data) (string, error) {
+	entity := explicit
+	if entity == "" {
+		if cfgEntity, ok := data.Raw["entity"].(string); ok && cfgEntity != "" {
+			entity = cfgEntity
+		} else {
+			entity = "experiments"
+		}
+	}
+	if !slices.Contains(entities, entity) {
+		return "", errors.New("entity must be one of: experiments, items")
+	}
+	return entity, nil
+}
+
 func browseTarget(cmd *Command, stderr io.Writer, env Env) (string, *client.Client, error) {
 	wd, err := env.workDir()
 	if err != nil {
@@ -337,16 +352,9 @@ func browseTarget(cmd *Command, stderr io.Writer, env Env) (string, *client.Clie
 	if err != nil {
 		return "", nil, err
 	}
-	entity := cmd.Entity
-	if entity == "" {
-		if cfgEntity, ok := data.Raw["entity"].(string); ok && cfgEntity != "" {
-			entity = cfgEntity
-		} else {
-			entity = "experiments"
-		}
-	}
-	if !slices.Contains(entities, entity) {
-		return "", nil, errors.New("entity must be one of: experiments, items")
+	entity, err := configuredEntity(cmd.Entity, data)
+	if err != nil {
+		return "", nil, err
 	}
 	_, c, err := resolveClient(data, cmd.Profile, "", stderr, env)
 	if err != nil {
