@@ -161,7 +161,7 @@ Document commands default to `report.md`, and sync commands also accept a direct
 | Command | Summary |
 |---|---|
 | `list` | List or search entities (`-q`, `--tag`, `--scope`, `--order`, `--all`, `--json`). |
-| `view <id>` | Print an entity body, save a snapshot (`-o <dir>`), print raw JSON (`--json`), or stream an attachment (`--attachment <name>`). |
+| `view [<doc-or-id>]` | Read a remote entity (accepts a local document, ID, or URL; defaults to `report.md`): print the body, save a snapshot (`-o <dir>`), print raw JSON (`--json`), or stream an attachment (`--attachment <name>`). |
 | `revisions [<doc-or-id>]` | List body revisions, or print one verbatim with `--rev <id>`. |
 | `comments [<id>]` | Print remote comments to the terminal. |
 | `activity` | Show a daily creation heatmap (`--team` groups by author). |

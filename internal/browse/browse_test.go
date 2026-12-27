@@ -32,7 +32,7 @@ func TestEntitiesTableJSONTruncationAndPagination(t *testing.T) {
 	fs := &fakeSearcher{
 		pages: [][]map[string]any{
 			{
-				{"id": 9, "date": "2026-11-20", "modified_at": "2026-11-22 10:00", "title": "First"},
+				{"id": 9, "date": "2026-11-20", "modified_at": "2026-11-22 10:00", "fullname": "Ada Lovelace", "title": "First"},
 				{"id": 120, "date": "2026-11-21", "modified_at": "2026-11-23 12:00", "title": "Second"},
 			},
 		},
@@ -48,7 +48,7 @@ func TestEntitiesTableJSONTruncationAndPagination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Entities: %v", err)
 	}
-	wantOut := "9    2026-11-22 10:00  First\n120  2026-11-23 12:00  Second\n"
+	wantOut := "9    2026-11-22 10:00  Ada Lovelace  First\n120  2026-11-23 12:00  -             Second\n"
 	if out.String() != wantOut {
 		t.Errorf("stdout =\n%q\nwant:\n%q", out.String(), wantOut)
 	}
@@ -140,5 +140,49 @@ func TestEntitiesPropagatesStdoutWriteError(t *testing.T) {
 		Limit:  &limit,
 	}, failingWriter{}, &errBuf); err == nil {
 		t.Fatal("expected stdout write error to propagate")
+	}
+}
+
+func TestEntitiesAuthorColumnByScope(t *testing.T) {
+	rows := []map[string]any{
+		{"id": 7, "date": "2026-11-20", "fullname": "Ada Lovelace", "title": "First"},
+		{"id": 12, "date": "2026-11-21", "fullname": "   ", "title": ""},
+		{"id": 45, "date": "2026-11-22", "fullname": "松井 太郎", "title": "Japanese"},
+		{"id": 100, "date": "2026-11-23", "fullname": "Bob", "title": "Fourth"},
+	}
+
+	cases := []struct {
+		scope string
+		want  string
+	}{
+		{
+			scope: "self",
+			want:  "7    2026-11-20  First\n12   2026-11-21\n45   2026-11-22  Japanese\n100  2026-11-23  Fourth\n",
+		},
+		{
+			scope: "team",
+			want:  "7    2026-11-20  Ada Lovelace  First\n12   2026-11-21  -\n45   2026-11-22  松井 太郎     Japanese\n100  2026-11-23  Bob           Fourth\n",
+		},
+		{
+			scope: "all",
+			want:  "7    2026-11-20  Ada Lovelace  First\n12   2026-11-21  -\n45   2026-11-22  松井 太郎     Japanese\n100  2026-11-23  Bob           Fourth\n",
+		},
+	}
+
+	limit := 50
+	for _, tc := range cases {
+		fs := &fakeSearcher{pages: [][]map[string]any{rows}}
+		var out, errBuf bytes.Buffer
+		err := browse.Entities(context.Background(), fs, browse.ListOptions{
+			Entity: "experiments",
+			Scope:  tc.scope,
+			Limit:  &limit,
+		}, &out, &errBuf)
+		if err != nil {
+			t.Fatalf("scope=%s: %v", tc.scope, err)
+		}
+		if out.String() != tc.want {
+			t.Errorf("scope=%s stdout =\n%q\nwant:\n%q", tc.scope, out.String(), tc.want)
+		}
 	}
 }

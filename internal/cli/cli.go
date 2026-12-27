@@ -188,7 +188,7 @@ func subcommandUsage(name string) string {
 	case "new":
 		return "usage: elport new [options] <title>"
 	case "view":
-		return "usage: elport view [options] <ID_OR_URL>"
+		return "usage: elport view [options] [doc-or-id-or-url]"
 	case "revisions":
 		return "usage: elport revisions [options] [doc-or-id]"
 	case "clone":
@@ -294,7 +294,7 @@ func Parse(args []string, stdout io.Writer) (*Command, int, error) {
 	case "list":
 		addChoiceFlag(fs, &cmd.Entity, "entity", "", "entity type to list (default: experiments)", entities)
 		addChoiceFlag(fs, &cmd.Scope, "scope", "self", "whose entities to list: self, team, all (default: self)", scopes)
-		fs.StringVarP(&cmd.Query, "query", "q", "", "search term")
+		fs.StringVarP(&cmd.Query, "query", "q", "", `search query (supports author:"Name", category:"Title", status:"Title")`)
 		fs.StringArrayVar(&cmd.Tags, "tag", nil, "only entities with this tag (repeat to require several)")
 		addChoiceFlag(fs, &cmd.Order, "order", "", "sort by this field", orders)
 		addChoiceFlag(fs, &cmd.Sort, "sort", "", "sort direction (default: desc)", sorts)
@@ -418,8 +418,8 @@ func Parse(args []string, stdout io.Writer) (*Command, int, error) {
 			return nil, ExitUsage, usageError{msg: fmt.Sprintf("%s does not accept positional arguments", name)}
 		}
 	case "view":
-		if len(pos) != 1 {
-			return nil, ExitUsage, usageError{msg: "view requires <id-or-url>"}
+		if len(pos) > 1 {
+			return nil, ExitUsage, usageError{msg: "view accepts at most one document, id, or URL"}
 		}
 		modes := 0
 		for _, flag := range []string{"json", "attachment", "attachment-id", "output"} {
@@ -439,7 +439,10 @@ func Parse(args []string, stdout io.Writer) (*Command, int, error) {
 		if fs.Changed("output") && cmd.Output == "" {
 			return nil, ExitUsage, usageError{msg: "-o/--output requires a directory"}
 		}
-		cmd.ID = pos[0]
+		cmd.ID = "report.md"
+		if len(pos) == 1 {
+			cmd.ID = pos[0]
+		}
 	case "mcp":
 		switch {
 		case len(pos) == 0:

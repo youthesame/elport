@@ -12,7 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
+	"unicode"
+
+	"golang.org/x/text/width"
 )
 
 const (
@@ -104,6 +106,36 @@ func stringField(row map[string]any, key string) string {
 	}
 }
 
+func rowAuthor(row map[string]any) string {
+	if author := strings.TrimSpace(stringField(row, "fullname")); author != "" {
+		return author
+	}
+	return "-"
+}
+
+func displayWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf) {
+			continue
+		}
+		switch width.LookupRune(r).Kind() {
+		case width.EastAsianWide, width.EastAsianFullwidth:
+			w += 2
+		default:
+			w++
+		}
+	}
+	return w
+}
+
+func padRight(s string, targetWidth int) string {
+	if pad := targetWidth - displayWidth(s); pad > 0 {
+		return s + strings.Repeat(" ", pad)
+	}
+	return s
+}
+
 func Entities(ctx context.Context, client Searcher, opts ListOptions, stdout, stderr io.Writer) error {
 	scopeID, ok := Scopes[opts.Scope]
 	if !ok {
@@ -173,21 +205,33 @@ func Entities(ctx context.Context, client Searcher, opts ListOptions, stdout, st
 		if col == "" {
 			col = "date"
 		}
+		showAuthor := opts.Scope == "team" || opts.Scope == "all"
 		idWidth := 0
 		whenWidth := 0
+		authorWidth := 0
 		for _, row := range rows {
-			if n := utf8.RuneCountInString(stringField(row, "id")); n > idWidth {
+			if n := displayWidth(stringField(row, "id")); n > idWidth {
 				idWidth = n
 			}
-			if n := utf8.RuneCountInString(stringField(row, col)); n > whenWidth {
+			if n := displayWidth(stringField(row, col)); n > whenWidth {
 				whenWidth = n
+			}
+			if showAuthor {
+				if n := displayWidth(rowAuthor(row)); n > authorWidth {
+					authorWidth = n
+				}
 			}
 		}
 		for _, row := range rows {
-			idStr := stringField(row, "id")
-			whenStr := stringField(row, col)
+			idCol := padRight(stringField(row, "id"), idWidth)
+			whenCol := padRight(stringField(row, col), whenWidth)
 			title := stringField(row, "title")
-			line := fmt.Sprintf("%-*s  %-*s  %s", idWidth, idStr, whenWidth, whenStr, title)
+			var line string
+			if showAuthor {
+				line = fmt.Sprintf("%s  %s  %s  %s", idCol, whenCol, padRight(rowAuthor(row), authorWidth), title)
+			} else {
+				line = fmt.Sprintf("%s  %s  %s", idCol, whenCol, title)
+			}
 			if _, err := fmt.Fprintln(stdout, strings.TrimRight(line, " \t")); err != nil {
 				return err
 			}

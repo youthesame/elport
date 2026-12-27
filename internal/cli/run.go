@@ -659,15 +659,32 @@ func writeJSON(w io.Writer, v any) error {
 	return enc.Encode(v)
 }
 
+func entityTarget(raw string, cmd *Command, stderr io.Writer, env Env) (string, int, *client.Client, error) {
+	if isRemoteTarget(raw) {
+		defaultEntity, c, err := browseTarget(cmd, stderr, env)
+		if err != nil {
+			return "", 0, nil, err
+		}
+		entity, eid, err := parseRemoteTarget(raw, cmd.Entity, defaultEntity, c)
+		return entity, eid, c, err
+	}
+	data, doc, err := loadDocument(raw, cmd.Entity, stderr, env)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	if !doc.HasID {
+		return "", 0, nil, errors.New("id is required")
+	}
+	metaProf, _ := doc.Meta.Values["profile"].(string)
+	_, c, err := resolveClient(data, cmd.Profile, metaProf, stderr, env)
+	return doc.Entity, doc.ID, c, err
+}
+
 func runView(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env) error {
 	if (cmd.Attachment != "" || cmd.AttachmentID > 0) && env.isTerminal(stdout) {
 		return errors.New("refusing to write attachment to a terminal; redirect to a file (> file) or pipe it")
 	}
-	defaultEntity, c, err := browseTarget(cmd, stderr, env)
-	if err != nil {
-		return err
-	}
-	entity, eid, err := parseRemoteTarget(cmd.ID, cmd.Entity, defaultEntity, c)
+	entity, eid, c, err := entityTarget(cmd.ID, cmd, stderr, env)
 	if err != nil {
 		return err
 	}
@@ -686,29 +703,8 @@ func runView(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env En
 	return sync.View(ctx, c, entity, eid, c.Root(), cmd.Output, stdout, stderr)
 }
 
-func revisionsTarget(cmd *Command, stderr io.Writer, env Env) (string, int, *client.Client, error) {
-	if isRemoteTarget(cmd.Doc) {
-		defaultEntity, c, err := browseTarget(cmd, stderr, env)
-		if err != nil {
-			return "", 0, nil, err
-		}
-		entity, eid, err := parseRemoteTarget(cmd.Doc, cmd.Entity, defaultEntity, c)
-		return entity, eid, c, err
-	}
-	data, doc, err := loadDocument(cmd.Doc, cmd.Entity, stderr, env)
-	if err != nil {
-		return "", 0, nil, err
-	}
-	if !doc.HasID {
-		return "", 0, nil, errors.New("id is required")
-	}
-	metaProf, _ := doc.Meta.Values["profile"].(string)
-	_, c, err := resolveClient(data, cmd.Profile, metaProf, stderr, env)
-	return doc.Entity, doc.ID, c, err
-}
-
 func runRevisions(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env) error {
-	entity, eid, c, err := revisionsTarget(cmd, stderr, env)
+	entity, eid, c, err := entityTarget(cmd.Doc, cmd, stderr, env)
 	if err != nil {
 		return err
 	}

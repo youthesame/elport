@@ -45,6 +45,17 @@ func planLocalForCT(body, docDir string, ignore []transclude.IgnoreLayer, attach
 	return plan.LocalCandidates(body, docDir, ignore, attachments, stderr)
 }
 
+func statusMetaDiffs(doc *Document, saved, remoteDoc map[string]any, online, hasBase bool) []string {
+	if !online && !hasBase {
+		return nil
+	}
+	var rm map[string]any
+	if online {
+		rm = remoteMeta(remoteDoc)
+	}
+	return diffMetaKeys(EditedMeta(doc.Meta, saved), nil, remoteDoc, rm, online)
+}
+
 func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Data, profile string, stdout, stderr io.Writer) (string, error) {
 	docPath := doc.Path
 	var err error
@@ -97,7 +108,10 @@ func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Dat
 	}
 
 	var summary []string
-	if docFormat != "" {
+	if online && !modeMismatch && docFormat != "" && targetCT != curCT {
+		_, _ = fmt.Fprintf(stdout, "format: %s → %s\n", contentTypeName(curCT), contentTypeName(targetCT))
+		summary = append(summary, "format switch")
+	} else if docFormat != "" {
 		_, _ = fmt.Fprintf(stdout, "format: %s\n", docFormat)
 	}
 	if !hasBase {
@@ -130,6 +144,9 @@ func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Dat
 			_, _ = fmt.Fprintln(stdout, "uploads reuse: unavailable (offline?)")
 			_, _ = fmt.Fprintln(stdout, "remote: unavailable (offline?)")
 			_, _ = fmt.Fprintln(stdout, "mode: unavailable (offline?)")
+			if metaDiffs := statusMetaDiffs(doc, saved, nil, false, hasBase); len(metaDiffs) > 0 {
+				_, _ = fmt.Fprintf(stdout, "metadata: %s\n", strings.Join(metaDiffs, ", "))
+			}
 			return "remote unavailable (offline?)", nil
 		}
 		return "", remoteErr
@@ -214,6 +231,16 @@ func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Dat
 		if differs {
 			summary = append(summary, "permissions differ")
 		}
+	}
+
+	if metaDiffs := statusMetaDiffs(doc, saved, remoteDoc, true, hasBase); len(metaDiffs) > 0 {
+		_, _ = fmt.Fprintf(stdout, "metadata: %s\n", strings.Join(metaDiffs, ", "))
+		summary = append(summary, "metadata differs")
+	}
+
+	if newTags := newMetaTags(doc.Meta, remoteDoc); len(newTags) > 0 {
+		_, _ = fmt.Fprintf(stdout, "tags +: %s\n", strings.Join(newTags, ", "))
+		summary = append(summary, fmt.Sprintf("%d new tag(s)", len(newTags)))
 	}
 
 	if !hasBase {
