@@ -369,11 +369,12 @@ image in `testdata/contract/images.env` changes.
 
 ## Local contract container
 
-- `testdata/contract/elab-container.sh up | down | run <cmd...>` boots a throwaway eLabFTW 6.0.9 + MySQL 8.4 (pinned
+- `testdata/contract/elab-container.sh up | down | exec <cmd...> | run <cmd...>` boots a throwaway eLabFTW 6.0.9 + MySQL 8.4 (pinned
   OCI digests in `testdata/contract/images.env`) on Apple `container` (macOS) or `docker compose` (Linux, CI), bound to
   `https://127.0.0.1:${ELAB_PORT:-3149}` only. It serves HTTPS with an ephemeral self-signed certificate for
   `IP:127.0.0.1`, so elport keeps `https://` and the default `verify_ssl = true`.
-- `run` seeds `testdata/contract/seed.yml` (team "Contract Lab", users `owner` and `peer` with fixed test-only API
+- `exec` runs a command with the same exported contract environment against an already-started container without tearing
+  it down (used by CI's throwaway runner to overlap `up` with `go test -c`). `run` seeds `testdata/contract/seed.yml` (team "Contract Lab", users `owner` and `peer` with fixed test-only API
   keys, categories `Synthesis`/`Analysis`, statuses `Running`/`Completed`), exports `ELPORT_CONTRACT_URL`,
   `ELPORT_CONTRACT_OWNER_KEY`, `ELPORT_CONTRACT_PEER_KEY`, and `SSL_CERT_FILE`, runs the command, and always tears
   everything down (containers, network, certificate):
