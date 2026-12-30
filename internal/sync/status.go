@@ -15,7 +15,6 @@ import (
 	"github.com/youthesame/elport/internal/config"
 	"github.com/youthesame/elport/internal/frontmatter"
 	"github.com/youthesame/elport/internal/plan"
-	"github.com/youthesame/elport/internal/state"
 	"github.com/youthesame/elport/internal/transclude"
 )
 
@@ -58,7 +57,7 @@ func approveLocalUploads(
 	docDir string,
 	hasRemote bool,
 	remoteDoc map[string]any,
-	saved map[string]any,
+	saved *savedState,
 	remoteBody RemoteBody,
 	curCT int,
 	baseURL string,
@@ -69,7 +68,7 @@ func approveLocalUploads(
 	if hasRemote {
 		extraRemotePaths = extractRemotePathsForBody(string(remoteBody), curCT, baseURL)
 	}
-	allRemotePaths := mergeUniqueStrings(savedStringList(saved, "remote_paths"), extraRemotePaths)
+	allRemotePaths := mergeUniqueStrings(saved.RemotePaths, extraRemotePaths)
 	approved, err := plan.ApproveFromLocalSources(localPlan, docDir, remoteSources, allRemotePaths, warn)
 	if err != nil {
 		return nil, err
@@ -98,7 +97,7 @@ func (u *uploadPlan) matchUploads(uploads []transclude.Upload) {
 	}
 }
 
-func statusMetaDiffs(doc *Document, saved, remoteDoc map[string]any, online, hasBase bool) []string {
+func statusMetaDiffs(doc *Document, saved *savedState, remoteDoc map[string]any, online, hasBase bool) []string {
 	if !online && !hasBase {
 		return nil
 	}
@@ -106,13 +105,13 @@ func statusMetaDiffs(doc *Document, saved, remoteDoc map[string]any, online, has
 	if online {
 		rm = remoteMeta(remoteDoc)
 	}
-	return diffMetaKeys(EditedMeta(doc.Meta, saved), nil, remoteDoc, rm, online)
+	return diffMetaKeys(editedMeta(doc.Meta, saved), nil, remoteDoc, rm, online)
 }
 
 func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Data, profile string, stdout, stderr io.Writer) (string, error) {
 	docPath := doc.Path
 	var err error
-	var saved map[string]any
+	saved := &savedState{}
 	var remote *Remote
 	var baseURL string
 	if doc.HasID {
@@ -121,18 +120,18 @@ func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Dat
 			return "", err
 		}
 		remote = &Remote{API: api, Entity: doc.Entity, ID: doc.ID, BaseURL: baseURL}
-		saved, err = state.Load(baseURL, doc.Entity, strconv.Itoa(doc.ID))
+		saved, err = loadState(baseURL, doc.Entity, doc.ID)
 		if err != nil {
 			return "", err
 		}
-		if err := CheckWorkingCopy(saved, docPath, doc.Entity, doc.ID); err != nil {
+		if err := checkWorkingCopy(saved, docPath, doc.Entity, doc.ID); err != nil {
 			return "", err
 		}
 	}
 
 	ignore := ignoreLayers(cfg)
 	docFormat := DocFormat(doc.Meta)
-	hasBase := HasBase(saved)
+	hasBase := saved.hasBase()
 
 	var remoteDoc map[string]any
 	var uploads []transclude.Upload
@@ -149,7 +148,7 @@ func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Dat
 	if online {
 		curCT = remoteContentType(remoteDoc)
 	}
-	targetCT, modeErr := ResolveEffectiveContentType(docFormat, doc.HasID, online, curCT, saved, doc.Entity, doc.ID)
+	targetCT, modeErr := resolveEffectiveContentType(docFormat, doc.HasID, online, curCT, saved, doc.Entity, doc.ID)
 	modeMismatch := modeErr != nil
 	if modeMismatch {
 		targetCT = curCT
@@ -170,7 +169,7 @@ func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Dat
 	if !hasBase {
 		_, _ = fmt.Fprintln(stdout, "local: base unavailable (comparison unavailable)")
 		summary = append(summary, "no base")
-	} else if doc.Body == LocalBody(strField(saved, "local_base")) {
+	} else if doc.Body == saved.localBase() {
 		_, _ = fmt.Fprintln(stdout, "local: clean")
 	} else {
 		_, _ = fmt.Fprintln(stdout, `local: dirty (use "elport push")`)
@@ -256,7 +255,7 @@ func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Dat
 		_, _ = fmt.Fprintln(stdout, "lock: locked (push refused; unlock in the Web UI)")
 	}
 
-	permChanges := PermissionChanges(EditedMeta(doc.Meta, saved), remoteDoc, nil, true)
+	permChanges := PermissionChanges(editedMeta(doc.Meta, saved), remoteDoc, nil, true)
 	if len(permChanges) > 0 {
 		permKeywords := map[int]string{}
 		for kw, lvl := range frontmatter.PermissionLevels {
@@ -294,14 +293,14 @@ func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Dat
 
 	if !hasBase {
 		_, _ = fmt.Fprintln(stdout, "remote: base unavailable (comparison unavailable)")
-	} else if remoteMatchesBase(remoteBody, RemoteBody(strField(saved, "remote_base")), curCT, savedBaseContentType(saved), baseURL) {
+	} else if remoteMatchesBase(remoteBody, saved.remoteBase(), curCT, saved.baseContentType(), baseURL) {
 		_, _ = fmt.Fprintln(stdout, "remote: unchanged")
 	} else {
 		_, _ = fmt.Fprintln(stdout, `remote: changed (use "elport pull")`)
 		summary = append(summary, "remote changed")
 	}
 	if modeMismatch {
-		_, _ = fmt.Fprintf(stdout, "mode mismatch: local base is %s, remote is %s\n", contentTypeName(SavedContentType(saved)), contentTypeName(curCT))
+		_, _ = fmt.Fprintf(stdout, "mode mismatch: local base is %s, remote is %s\n", contentTypeName(saved.baseContentType()), contentTypeName(curCT))
 		summary = append(summary, "mode mismatch")
 	}
 	if locked {
@@ -346,7 +345,7 @@ func Diff(ctx context.Context, docPath string, api API, cfg *config.Data, profil
 
 func DiffDocument(ctx context.Context, doc *Document, api API, cfg *config.Data, profile string, baseOnly bool, stdout, stderr io.Writer) error {
 	docPath := doc.Path
-	var saved map[string]any
+	saved := &savedState{}
 	var remote *Remote
 	if doc.HasID {
 		_, baseURL, _, err := config.BaseTarget(cfg, profile, metaProfile(doc.Meta))
@@ -354,7 +353,7 @@ func DiffDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 			return err
 		}
 		remote = &Remote{API: api, Entity: doc.Entity, ID: doc.ID, BaseURL: baseURL}
-		saved, err = state.Load(baseURL, doc.Entity, strconv.Itoa(doc.ID))
+		saved, err = loadState(baseURL, doc.Entity, doc.ID)
 		if err != nil {
 			return err
 		}
@@ -362,10 +361,10 @@ func DiffDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 
 	var other, local, fromFile string
 	if baseOnly {
-		if !HasBase(saved) {
+		if !saved.hasBase() {
 			return errors.New("base unavailable; cannot show --base diff")
 		}
-		other = strField(saved, "local_base")
+		other = string(saved.localBase())
 		local = string(doc.Body)
 		fromFile = "base"
 	} else {
@@ -382,7 +381,7 @@ func DiffDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		}
 		curCT := remoteContentType(remoteDoc)
 		rawRemote := RemoteBody(strField(remoteDoc, "body"))
-		lifted, err := liftRemoteForSync(rawRemote, curCT, saved, uploads, filepath.Dir(docPath), remote.BaseURL, HasBase(saved) && savedBaseContentType(saved) == curCT, cfg, metaAttachments(doc.Meta))
+		lifted, err := liftRemoteForSync(rawRemote, curCT, saved, uploads, filepath.Dir(docPath), remote.BaseURL, saved.hasBase() && saved.baseContentType() == curCT, cfg, metaAttachments(doc.Meta))
 		if err != nil {
 			return err
 		}

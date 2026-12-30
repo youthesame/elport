@@ -3,6 +3,7 @@ package sync
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -295,8 +296,8 @@ func mergeMeta(meta frontmatter.Meta, base map[string]any, remoteDoc map[string]
 	return merged, newBase
 }
 
-func rememberRemotePathsForSources(saved map[string]any, baseURL string, extraPaths []string, sources ...plan.RemoteSource) []string {
-	seen := savedStringList(saved, "remote_paths")
+func rememberRemotePathsForSources(saved *savedState, baseURL string, extraPaths []string, sources ...plan.RemoteSource) []string {
+	seen := slices.Clone(saved.RemotePaths)
 	inSeen := make(map[string]bool, len(seen))
 	for _, v := range seen {
 		inSeen[v] = true
@@ -316,70 +317,6 @@ func rememberRemotePathsForSources(saved map[string]any, baseURL string, extraPa
 		}
 	}
 	return seen
-}
-
-func carriedState(saved map[string]any) map[string]any {
-	out := map[string]any{}
-	if saved == nil {
-		return out
-	}
-	if dl := savedDocLinks(saved); len(dl) > 0 {
-		out["doc_links"] = dl
-	}
-	if links := savedLinks(saved); len(links) > 0 {
-		out["links"] = links
-	}
-	return out
-}
-
-func savedLinks(saved map[string]any) [][]any {
-	if saved == nil {
-		return nil
-	}
-	raw, ok := saved["links"].([]any)
-	if !ok || len(raw) == 0 {
-		return nil
-	}
-	out := make([][]any, 0, len(raw))
-	for _, item := range raw {
-		pair, ok := item.([]any)
-		if !ok || len(pair) != 2 {
-			continue
-		}
-		ent, ok := pair[0].(string)
-		if !ok {
-			continue
-		}
-		id, ok := anyToInt(pair[1])
-		if !ok {
-			continue
-		}
-		out = append(out, []any{ent, id})
-	}
-	return out
-}
-
-func savedMap(saved map[string]any, key string) map[string]any {
-	if saved == nil {
-		return map[string]any{}
-	}
-	m, ok := saved[key].(map[string]any)
-	if !ok || m == nil {
-		return map[string]any{}
-	}
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
-}
-
-func hasKey(m map[string]any, key string) bool {
-	if m == nil {
-		return false
-	}
-	_, ok := m[key]
-	return ok
 }
 
 func metaEqual(a, b frontmatter.Meta) bool {

@@ -38,28 +38,6 @@ func DocFormat(meta frontmatter.Meta) string {
 	return s
 }
 
-func SavedContentType(saved map[string]any) int {
-	ct, ok := intField(saved, "content_type")
-	if !ok {
-		return 0
-	}
-	return ct
-}
-
-func savedBaseContentType(saved map[string]any) int {
-	if ct := SavedContentType(saved); ct == 1 || ct == 2 {
-		return ct
-	}
-	return 2
-}
-
-func pendingRemoteContentType(saved map[string]any) int {
-	if ct, ok := intField(saved, "pending_remote_ct"); ok && (ct == 1 || ct == 2) {
-		return ct
-	}
-	return 2
-}
-
 func remoteContentType(remoteDoc map[string]any) int {
 	if IsHTML(remoteDoc) {
 		return 1
@@ -74,11 +52,7 @@ func contentTypeName(ct int) string {
 	return "markdown"
 }
 
-func HasBase(saved map[string]any) bool {
-	return saved != nil && (hasKey(saved, "remote_base") || hasKey(saved, "local_base"))
-}
-
-func ResolveEffectiveContentType(docFormat string, hasRemote, online bool, remoteCT int, saved map[string]any, entity string, eid int) (int, error) {
+func resolveEffectiveContentType(docFormat string, hasRemote, online bool, remoteCT int, saved *savedState, entity string, eid int) (int, error) {
 	switch docFormat {
 	case "html":
 		return 1, nil
@@ -89,13 +63,13 @@ func ResolveEffectiveContentType(docFormat string, hasRemote, online bool, remot
 		return 1, nil
 	}
 	if !online {
-		if ct := SavedContentType(saved); ct == 1 || ct == 2 {
-			return ct, nil
+		if saved.ContentType == 1 || saved.ContentType == 2 {
+			return saved.ContentType, nil
 		}
 		return 1, nil
 	}
-	if HasBase(saved) {
-		savedCT := savedBaseContentType(saved)
+	if saved.hasBase() {
+		savedCT := saved.baseContentType()
 		if savedCT != remoteCT {
 			return 0, fmt.Errorf("%s/%d mode mismatch (local base is %s, remote is %s); inspect with 'elport diff' or set 'format:' explicitly in front matter", entity, eid, contentTypeName(savedCT), contentTypeName(remoteCT))
 		}
@@ -119,11 +93,11 @@ func remoteMatchesBase(remoteBody, savedRemoteBase RemoteBody, curCT, savedCT in
 	return false
 }
 
-func remoteSourcesForPlan(remoteDoc, saved map[string]any, remoteBody RemoteBody) []plan.RemoteSource {
+func remoteSourcesForPlan(remoteDoc map[string]any, saved *savedState, remoteBody RemoteBody) []plan.RemoteSource {
 	return []plan.RemoteSource{
 		{Body: string(remoteBody), ContentType: remoteContentType(remoteDoc)},
-		{Body: strField(saved, "remote_base"), ContentType: savedBaseContentType(saved)},
-		{Body: strField(saved, "pending_remote"), ContentType: pendingRemoteContentType(saved)},
+		{Body: string(saved.remoteBase()), ContentType: saved.baseContentType()},
+		{Body: string(saved.pendingRemote()), ContentType: saved.pendingRemoteContentType()},
 	}
 }
 
@@ -558,7 +532,7 @@ type liftedResult struct {
 func liftRemoteForSync(
 	remoteBody RemoteBody,
 	curCT int,
-	saved map[string]any,
+	saved *savedState,
 	uploads []transclude.Upload,
 	docDir string,
 	baseURL string,
@@ -567,14 +541,14 @@ func liftRemoteForSync(
 	explicitAttachments []string,
 ) (liftedResult, error) {
 	revUploads := ReversibleUploads(uploads)
-	written := filterValidDocLinks(savedDocLinks(saved), docDir, baseURL, string(remoteBody), curCT, cfg)
+	written := filterValidDocLinks(saved.DocLinks, docDir, baseURL, string(remoteBody), curCT, cfg)
 
 	priorRemoteRaw := rememberRemotePathsForSources(
 		saved,
 		baseURL,
 		nil,
-		plan.RemoteSource{Body: strField(saved, "remote_base"), ContentType: savedBaseContentType(saved)},
-		plan.RemoteSource{Body: strField(saved, "pending_remote"), ContentType: pendingRemoteContentType(saved)},
+		plan.RemoteSource{Body: string(saved.remoteBase()), ContentType: saved.baseContentType()},
+		plan.RemoteSource{Body: string(saved.pendingRemote()), ContentType: saved.pendingRemoteContentType()},
 	)
 
 	var (
@@ -607,7 +581,7 @@ func liftRemoteForSync(
 	}
 	fullSrc, fullUsed := localize(fullServerMD)
 
-	if curCT != 1 || !allowPreserving || !HasBase(saved) || savedBaseContentType(saved) != 1 {
+	if curCT != 1 || !allowPreserving || !saved.hasBase() || saved.baseContentType() != 1 {
 		return liftedResult{
 			source:        fullSrc,
 			outgoing:      fullServerMD,
@@ -624,18 +598,18 @@ func liftRemoteForSync(
 		return src, nil
 	}
 
-	localBase := strField(saved, "local_base")
+	localBase := string(saved.localBase())
 	currentOutgoing := resolveCurrentOutgoing(localBase, docDir, reservedUploads, reservedEntities, uploads, fullUsed, cfg, baseURL)
-	outgoingBase := strField(saved, "outgoing_base")
-	if !hasKey(saved, "outgoing_base") {
-		outgoingBase = currentOutgoing
+	outgoingBase := currentOutgoing
+	if saved.OutgoingBase != nil {
+		outgoingBase = *saved.OutgoingBase
 	}
 
 	pres, err := render.HTMLToMarkdownPreservingBases(render.PreserveInput{
 		LocalBase:       localBase,
 		OutgoingBase:    outgoingBase,
 		CurrentOutgoing: currentOutgoing,
-		RemoteBaseHTML:  strField(saved, "remote_base"),
+		RemoteBaseHTML:  string(saved.remoteBase()),
 		RemoteHTML:      string(remoteBody),
 		BaseURL:         baseURL,
 		LocalizeBlock:   localizeBlock,
@@ -668,13 +642,13 @@ func tryAdoptNoBase(
 	targetCT int,
 	curCT int,
 	remoteDoc map[string]any,
-	saved map[string]any,
+	saved *savedState,
 	uploads []transclude.Upload,
 	cfg *config.Data,
 	baseURL string,
 	workDir string,
 ) *adoptionResult {
-	if !doc.HasID || HasBase(saved) || curCT != targetCT || strings.TrimSpace(string(doc.Body)) == "" {
+	if !doc.HasID || saved.hasBase() || curCT != targetCT || strings.TrimSpace(string(doc.Body)) == "" {
 		return nil
 	}
 	docDir := filepath.Dir(doc.Path)
