@@ -157,7 +157,13 @@ jobs:
           go-version: stable
 
       - name: live contract (ephemeral HTTPS eLabFTW 6.0.9 on 127.0.0.1)
-        run: testdata/contract/elab-container.sh run go test -v -race -count=1 -run TestLiveContract ./internal/cli
+        run: |
+          # Ephemeral CI runner skips teardown (`down`); local runs should use `elab-container.sh run`.
+          testdata/contract/elab-container.sh up &
+          up_pid=$!
+          go test -race -c -o "$RUNNER_TEMP/contract.test" ./internal/cli
+          wait "$up_pid"
+          testdata/contract/elab-container.sh exec "$RUNNER_TEMP/contract.test" -test.v -test.count=1 -test.timeout=10m -test.run TestLiveContract
 
   go-release-snapshot:
     runs-on: ubuntu-latest
