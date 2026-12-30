@@ -380,10 +380,18 @@ func TestCLIBidirectionalHTMLSwitchPullAdoptionAndRevert(t *testing.T) {
 	if code := cli.RunWithEnv(context.Background(), []string{"push", docPath}, nil, &out, &errBuf, env); code != cli.ExitError || !strings.Contains(errBuf.String(), "format switch requires confirmation") {
 		t.Fatalf("2->1 push without --yes should require confirmation: code=%d err=%q", code, errBuf.String())
 	}
+	tty := true
+	ttyEnv := env
+	ttyEnv.IsTTY = &tty
 	out.Reset()
 	errBuf.Reset()
-	if code := cli.RunWithEnv(context.Background(), []string{"push", "--yes", docPath}, nil, &out, &errBuf, env); code != cli.ExitOK {
-		t.Fatalf("2->1 push with --yes failed (code=%d): out=%q err=%q", code, out.String(), errBuf.String())
+	if code := cli.RunWithEnv(context.Background(), []string{"push", docPath}, strings.NewReader("n\n"), &out, &errBuf, ttyEnv); code != cli.ExitError || !strings.Contains(out.String(), "switch experiments/90 from markdown to html? [y/N] ") || !strings.Contains(errBuf.String(), "format switch cancelled") {
+		t.Fatalf("2->1 interactive cancel failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.RunWithEnv(context.Background(), []string{"push", docPath}, strings.NewReader("y\n"), &out, &errBuf, ttyEnv); code != cli.ExitOK {
+		t.Fatalf("2->1 interactive accept failed (code=%d): out=%q err=%q", code, out.String(), errBuf.String())
 	}
 
 	mu.Lock()

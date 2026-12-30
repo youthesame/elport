@@ -43,7 +43,6 @@ func inspectFixture() *fakeAPI {
 		},
 	}
 	return &fakeAPI{
-		root:      inspectBase,
 		entities:  map[string]map[string]any{entKey("experiments", 5): doc},
 		uploads:   map[string][]map[string]any{entKey("experiments", 5): {uploads[0].(map[string]any), uploads[1].(map[string]any), uploads[2].(map[string]any)}},
 		downloads: map[int][]byte{11: []byte("PNGDATA"), 12: []byte("a,b\n")},

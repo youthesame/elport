@@ -174,6 +174,7 @@ func WithRootCAs(pool *x509.CertPool) Option {
 }
 
 type Client struct {
+	resolve     func() (*Client, error)
 	root        string
 	base        string
 	origin      string
@@ -189,6 +190,24 @@ type Client struct {
 	infoVal  map[string]any
 	infoErr  error
 	catalogs map[string][]map[string]any
+}
+
+func NewLazy(resolve func() (*Client, error)) *Client {
+	return &Client{resolve: sync.OnceValues(resolve)}
+}
+
+func (c *Client) unwrap() (*Client, error) {
+	if c.resolve == nil {
+		return c, nil
+	}
+	resolved, err := c.resolve()
+	if err != nil {
+		return nil, err
+	}
+	if resolved == nil {
+		return nil, errors.New("lazy client resolver returned nil")
+	}
+	return resolved.unwrap()
 }
 
 type idleTimeoutConn struct {
@@ -349,14 +368,26 @@ func New(baseURL string, apiKey config.APIKey, verifySSL bool, opts ...Option) (
 }
 
 func (c *Client) Root() string {
+	c, err := c.unwrap()
+	if err != nil {
+		return ""
+	}
 	return c.root
 }
 
 func (c *Client) ReadOnly() bool {
+	c, err := c.unwrap()
+	if err != nil {
+		return false
+	}
 	return c.readOnly
 }
 
 func (c *Client) KeyIDPrefix() string {
+	c, err := c.unwrap()
+	if err != nil {
+		return ""
+	}
 	raw := c.key.Reveal()
 	dash := strings.IndexByte(raw, '-')
 	if dash <= 0 {
@@ -427,6 +458,10 @@ func readAllWithIdleTimeout(ctx context.Context, r io.Reader, idle time.Duration
 }
 
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, contentType string, body io.Reader, getBody func() (io.ReadCloser, error)) (int, http.Header, []byte, error) {
+	c, err := c.unwrap()
+	if err != nil {
+		return 0, nil, nil, err
+	}
 	if c.readOnly && method != http.MethodGet {
 		return 0, nil, nil, fmt.Errorf("refusing %s %s: read-only mode is enabled", method, strings.TrimLeft(path, "/"))
 	}
@@ -508,6 +543,10 @@ func (c *Client) doJSON(ctx context.Context, method, path string, query url.Valu
 }
 
 func (c *Client) Me(ctx context.Context) (map[string]any, error) {
+	c, err := c.unwrap()
+	if err != nil {
+		return nil, err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.identity != nil {
@@ -526,6 +565,10 @@ func (c *Client) Me(ctx context.Context) (map[string]any, error) {
 }
 
 func (c *Client) Info(ctx context.Context) (map[string]any, error) {
+	c, err := c.unwrap()
+	if err != nil {
+		return nil, err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.infoErr != nil {
@@ -694,6 +737,10 @@ func (c *Client) Upload(ctx context.Context, entity string, eid int, approved pl
 	if !approved.Valid() {
 		return nil, errors.New("refusing unapproved upload path")
 	}
+	c, err := c.unwrap()
+	if err != nil {
+		return nil, err
+	}
 	p, err := entityPath(entity, eid, "/uploads")
 	if err != nil {
 		return nil, err
@@ -770,6 +817,10 @@ func (c *Client) AddComment(ctx context.Context, entity string, eid int, text st
 }
 
 func (c *Client) catalog(ctx context.Context, teamID any, resource string) ([]map[string]any, error) {
+	c, err := c.unwrap()
+	if err != nil {
+		return nil, err
+	}
 	key := fmt.Sprintf("%v|%s", teamID, resource)
 	c.mu.Lock()
 	defer c.mu.Unlock()

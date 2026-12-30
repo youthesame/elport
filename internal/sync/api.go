@@ -2,13 +2,11 @@ package sync
 
 import (
 	"context"
-	"net/url"
 
 	"github.com/youthesame/elport/internal/plan"
 )
 
 type API interface {
-	Root() string
 	Me(ctx context.Context) (map[string]any, error)
 	Info(ctx context.Context) (map[string]any, error)
 	Get(ctx context.Context, entity string, eid int) (map[string]any, error)
@@ -23,5 +21,4 @@ type API interface {
 	AddComment(ctx context.Context, entity string, eid int, text string) error
 	Categories(ctx context.Context, teamID any, entity string) ([]map[string]any, error)
 	Statuses(ctx context.Context, teamID any, entity string) ([]map[string]any, error)
-	Search(ctx context.Context, entity string, params url.Values) ([]map[string]any, error)
 }

@@ -1,8 +1,6 @@
 package sync
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"html"
 	"io"
@@ -20,11 +18,6 @@ import (
 	"github.com/youthesame/elport/internal/render"
 	"github.com/youthesame/elport/internal/transclude"
 )
-
-func BodySHA256(body string) string {
-	sum := sha256.Sum256([]byte(body))
-	return hex.EncodeToString(sum[:])
-}
 
 func ExtractPatchBody(stored map[string]any) (string, bool) {
 	if stored == nil {
@@ -200,18 +193,6 @@ func attachmentURLsFromRemoteBody(body string, uploads []transclude.Upload, base
 	}
 	sort.Strings(out)
 	return out
-}
-
-func stringSlicesEqual(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func htmlPushFailureDetail(newUploads []plan.ApprovedUploadPath, narrowed bool) string {

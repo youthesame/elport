@@ -383,7 +383,7 @@ func (h *leanHarness) ensureFig(key string) {
 		"long_name":      fmt.Sprintf("ab/%d-fig.png", uid),
 		"storage":        1,
 		"hash_algorithm": "sha256",
-		"hash":           sync.BodySHA256(string(raw)),
+		"hash":           sha256Extra(raw)["hash"],
 	})
 }
 

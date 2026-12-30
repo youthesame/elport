@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -29,7 +28,6 @@ import (
 	"github.com/youthesame/elport/internal/config"
 	"github.com/youthesame/elport/internal/frontmatter"
 	"github.com/youthesame/elport/internal/help"
-	"github.com/youthesame/elport/internal/plan"
 	"github.com/youthesame/elport/internal/selfupdate"
 	"github.com/youthesame/elport/internal/sync"
 	"github.com/youthesame/elport/internal/transclude"
@@ -161,6 +159,25 @@ func readLineCtx(ctx context.Context, reader *bufio.Reader) (string, error) {
 		return "", ctx.Err()
 	case res := <-ch:
 		return res.line, res.err
+	}
+}
+
+func confirmPrompt(stdin io.Reader, stdout io.Writer, env Env) func(context.Context, string) (bool, error) {
+	if stdin == nil || !env.canPrompt(stdin, stdout) {
+		return nil
+	}
+	reader := bufio.NewReader(stdin)
+	return func(ctx context.Context, question string) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		_, _ = fmt.Fprintf(stdout, "%s [y/N] ", question)
+		line, err := readLineCtx(ctx, reader)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false, err
+		}
+		answer := strings.ToLower(strings.TrimSpace(line))
+		return answer == "y" || answer == "yes", nil
 	}
 }
 
@@ -316,18 +333,6 @@ func runProfile(cmd *Command, stdout, stderr io.Writer, env Env) error {
 	return nil
 }
 
-func resolveClient(data *config.Data, profile, metaProfile string, stderr io.Writer, env Env) (string, *client.Client, error) {
-	name, baseURL, apiKey, verifySSL, err := config.Resolve(data, profile, metaProfile, env.keyring(), stderr)
-	if err != nil {
-		return "", nil, err
-	}
-	c, err := client.New(baseURL, apiKey, verifySSL, env.clientOptions(data.ReadOnly)...)
-	if err != nil {
-		return "", nil, err
-	}
-	return name, c, nil
-}
-
 func configuredEntity(explicit string, data *config.Data) (string, error) {
 	entity := explicit
 	if entity == "" {
@@ -356,7 +361,7 @@ func browseTarget(cmd *Command, stderr io.Writer, env Env) (string, *client.Clie
 	if err != nil {
 		return "", nil, err
 	}
-	_, c, err := resolveClient(data, cmd.Profile, "", stderr, env)
+	_, c, err := resolveClientCached(data, cmd.Profile, "", stderr, env, nil)
 	if err != nil {
 		return "", nil, err
 	}
@@ -419,148 +424,6 @@ func parseRemoteTarget(raw, explicitEntity, defaultEntity string, c *client.Clie
 		entity = defaultEntity
 	}
 	return entity, eid, nil
-}
-
-type lazyAPI struct {
-	init   func() (*client.Client, error)
-	once   gosync.Once
-	client *client.Client
-	err    error
-}
-
-func (l *lazyAPI) get() (*client.Client, error) {
-	l.once.Do(func() {
-		l.client, l.err = l.init()
-	})
-	return l.client, l.err
-}
-
-func (l *lazyAPI) Root() string {
-	c, err := l.get()
-	if err != nil {
-		return ""
-	}
-	return c.Root()
-}
-
-func (l *lazyAPI) Me(ctx context.Context) (map[string]any, error) {
-	c, err := l.get()
-	if err != nil {
-		return nil, err
-	}
-	return c.Me(ctx)
-}
-
-func (l *lazyAPI) Info(ctx context.Context) (map[string]any, error) {
-	c, err := l.get()
-	if err != nil {
-		return nil, err
-	}
-	return c.Info(ctx)
-}
-
-func (l *lazyAPI) Get(ctx context.Context, entity string, eid int) (map[string]any, error) {
-	c, err := l.get()
-	if err != nil {
-		return nil, err
-	}
-	return c.Get(ctx, entity, eid)
-}
-
-func (l *lazyAPI) Create(ctx context.Context, entity, title string, contentType int) (map[string]any, error) {
-	c, err := l.get()
-	if err != nil {
-		return nil, err
-	}
-	return c.Create(ctx, entity, title, contentType)
-}
-
-func (l *lazyAPI) Patch(ctx context.Context, entity string, eid int, payload map[string]any) (map[string]any, error) {
-	c, err := l.get()
-	if err != nil {
-		return nil, err
-	}
-	return c.Patch(ctx, entity, eid, payload)
-}
-
-func (l *lazyAPI) Uploads(ctx context.Context, entity string, eid int) ([]map[string]any, error) {
-	c, err := l.get()
-	if err != nil {
-		return nil, err
-	}
-	return c.Uploads(ctx, entity, eid)
-}
-
-func (l *lazyAPI) Comments(ctx context.Context, entity string, eid int) ([]map[string]any, error) {
-	c, err := l.get()
-	if err != nil {
-		return nil, err
-	}
-	return c.Comments(ctx, entity, eid)
-}
-
-func (l *lazyAPI) Upload(ctx context.Context, entity string, eid int, approved plan.ApprovedUploadPath) (map[string]any, error) {
-	c, err := l.get()
-	if err != nil {
-		return nil, err
-	}
-	return c.Upload(ctx, entity, eid, approved)
-}
-
-func (l *lazyAPI) Download(ctx context.Context, entity string, eid, uid int) ([]byte, error) {
-	c, err := l.get()
-	if err != nil {
-		return nil, err
-	}
-	return c.Download(ctx, entity, eid, uid)
-}
-
-func (l *lazyAPI) AddTag(ctx context.Context, entity string, eid int, tag string) error {
-	c, err := l.get()
-	if err != nil {
-		return err
-	}
-	return c.AddTag(ctx, entity, eid, tag)
-}
-
-func (l *lazyAPI) AddLink(ctx context.Context, entity string, eid int, targetEntity string, targetID int) error {
-	c, err := l.get()
-	if err != nil {
-		return err
-	}
-	return c.AddLink(ctx, entity, eid, targetEntity, targetID)
-}
-
-func (l *lazyAPI) AddComment(ctx context.Context, entity string, eid int, text string) error {
-	c, err := l.get()
-	if err != nil {
-		return err
-	}
-	return c.AddComment(ctx, entity, eid, text)
-}
-
-func (l *lazyAPI) Categories(ctx context.Context, teamID any, entity string) ([]map[string]any, error) {
-	c, err := l.get()
-	if err != nil {
-		return nil, err
-	}
-	return c.Categories(ctx, teamID, entity)
-}
-
-func (l *lazyAPI) Statuses(ctx context.Context, teamID any, entity string) ([]map[string]any, error) {
-	c, err := l.get()
-	if err != nil {
-		return nil, err
-	}
-	return c.Statuses(ctx, teamID, entity)
-}
-
-func (l *lazyAPI) Search(ctx context.Context, entity string, params url.Values) ([]map[string]any, error) {
-	c, err := l.get()
-	if err != nil {
-		return nil, err
-	}
-	return c.Search(ctx, entity, params)
 }
 
 type clientCacheKey struct {
@@ -637,18 +500,16 @@ func loadDocument(docPath, cliEntity string, stderr io.Writer, env Env) (*config
 	return data, doc, nil
 }
 
-func docTarget(docPath, cliProfile, cliEntity string, stderr io.Writer, env Env, cache *clientCache) (*config.Data, *sync.Document, sync.API, error) {
+func docTarget(docPath, cliProfile, cliEntity string, stderr io.Writer, env Env, cache *clientCache) (*config.Data, *sync.Document, *client.Client, error) {
 	data, doc, err := loadDocument(docPath, cliEntity, stderr, env)
 	if err != nil {
 		return nil, doc, nil, err
 	}
 	metaProf, _ := doc.Meta.Values["profile"].(string)
-	api := &lazyAPI{
-		init: func() (*client.Client, error) {
-			_, c, err := resolveClientCached(data, cliProfile, metaProf, stderr, env, cache)
-			return c, err
-		},
-	}
+	api := client.NewLazy(func() (*client.Client, error) {
+		_, c, err := resolveClientCached(data, cliProfile, metaProf, stderr, env, cache)
+		return c, err
+	})
 	return data, doc, api, nil
 }
 
@@ -676,7 +537,7 @@ func entityTarget(raw string, cmd *Command, stderr io.Writer, env Env) (string, 
 		return "", 0, nil, errors.New("id is required")
 	}
 	metaProf, _ := doc.Meta.Values["profile"].(string)
-	_, c, err := resolveClient(data, cmd.Profile, metaProf, stderr, env)
+	_, c, err := resolveClientCached(data, cmd.Profile, metaProf, stderr, env, nil)
 	return doc.Entity, doc.ID, c, err
 }
 
@@ -904,13 +765,16 @@ func runDocOne(ctx context.Context, cmd *Command, docPath string, stdin io.Reade
 			}
 		}
 		wd, _ := env.workDir()
+		var confirm func(context.Context, string) (bool, error)
+		if !batch {
+			confirm = confirmPrompt(stdin, stdout, env)
+		}
 		s, err := sync.PushDocument(ctx, doc, c, data, sync.PushOptions{
 			Profile:   cmd.Profile,
 			DryRun:    cmd.DryRun,
 			Force:     cmd.Force,
 			AssumeYes: cmd.Yes,
-			Stdin:     stdin,
-			CanPrompt: !batch && env.canPrompt(stdin, stdout),
+			Confirm:   confirm,
 			WorkDir:   wd,
 		}, stdout, stderr)
 		return s, true, doc, err
@@ -926,9 +790,8 @@ func runDocOne(ctx context.Context, cmd *Command, docPath string, stdin io.Reade
 	case "fetch":
 		s, err := sync.FetchDocument(ctx, doc, c, data, cmd.Profile, stdout, stderr)
 		return s, true, doc, err
-	default:
-		return "", false, doc, fmt.Errorf("%s: not yet implemented in Go build", cmd.Name)
 	}
+	return "", false, doc, nil
 }
 
 const batchReadWorkers = 8
@@ -962,6 +825,38 @@ func orderedParallel[T any](n, workers int, run func(int) T, emit func(int, T)) 
 		results[i] = nil
 		emit(i, res)
 		<-window
+	}
+}
+
+func flushIndentedStderr(stderr io.Writer, captured string) {
+	for _, line := range strings.Split(strings.TrimSuffix(captured, "\n"), "\n") {
+		if line != "" {
+			_, _ = fmt.Fprintf(stderr, "    %s\n", line)
+		}
+	}
+}
+
+func writeBatchTally(stdout io.Writer, counts map[string]int, skipped int) {
+	var tally []string
+	for _, item := range []struct {
+		mark  string
+		label string
+	}{
+		{"✓", "done"},
+		{"·", sync.UpToDate},
+		{"*", "to sync"},
+		{"!", "missing"},
+		{"✗", "failed"},
+	} {
+		if counts[item.mark] > 0 {
+			tally = append(tally, fmt.Sprintf("%d %s", counts[item.mark], item.label))
+		}
+	}
+	if skipped > 0 {
+		tally = append(tally, fmt.Sprintf("%d skipped", skipped))
+	}
+	if len(tally) > 0 {
+		_, _ = fmt.Fprintln(stdout, strings.Join(tally, ", "))
 	}
 }
 
@@ -1024,31 +919,13 @@ func runDocCommand(ctx context.Context, cmd *Command, stdin io.Reader, stdout, s
 			counts[m]++
 			_, _ = fmt.Fprintf(stdout, "%s %s  %s  %s\n", m, p, ident, r.summary)
 		}
-		for _, line := range strings.Split(strings.TrimSuffix(r.capErr.String(), "\n"), "\n") {
-			if line != "" {
-				_, _ = fmt.Fprintf(stderr, "    %s\n", line)
-			}
-		}
+		flushIndentedStderr(stderr, r.capErr.String())
 		if r.capOut.Len() > 0 {
 			_, _ = fmt.Fprintf(stdout, "=== %s\n", p)
 			_, _ = io.WriteString(stdout, r.capOut.String())
 		}
 	})
-	var tally []string
-	for _, item := range []struct {
-		m string
-		w string
-	}{{"✓", "done"}, {"·", sync.UpToDate}, {"*", "to sync"}, {"✗", "failed"}} {
-		if counts[item.m] > 0 {
-			tally = append(tally, fmt.Sprintf("%d %s", counts[item.m], item.w))
-		}
-	}
-	if skipped > 0 {
-		tally = append(tally, fmt.Sprintf("%d skipped", skipped))
-	}
-	if len(tally) > 0 {
-		_, _ = fmt.Fprintln(stdout, strings.Join(tally, ", "))
-	}
+	writeBatchTally(stdout, counts, skipped)
 	if counts["✗"] > 0 {
 		return ExitError
 	}
@@ -1128,7 +1005,7 @@ func runWhoami(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env 
 	if err != nil {
 		return err
 	}
-	profileName, c, err := resolveClient(data, cmd.Profile, "", stderr, env)
+	profileName, c, err := resolveClientCached(data, cmd.Profile, "", stderr, env, nil)
 	if err != nil {
 		return err
 	}
@@ -1365,8 +1242,6 @@ func RunWithEnv(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		} else {
 			runErr = runMCP(ctx, cmd, stdin, stdout, stderr, env)
 		}
-	default:
-		runErr = fmt.Errorf("%s: not yet implemented in Go build", cmd.Name)
 	}
 
 	if runErr != nil {
@@ -1400,23 +1275,12 @@ func runSelfUpdate(ctx context.Context, cmd *Command, stdin io.Reader, stdout io
 		Check:         cmd.Check,
 		Version:       cmd.TargetVersion,
 		AssumeYes:     cmd.Yes,
+		Confirm:       confirmPrompt(stdin, stdout, env),
 		Stamped:       Version,
 		ModuleVersion: moduleVersion,
 		Executable:    exe,
 		GOOS:          runtime.GOOS,
 		GOARCH:        runtime.GOARCH,
-	}
-	if stdin != nil && env.canPrompt(stdin, stdout) {
-		reader := bufio.NewReader(stdin)
-		opts.Confirm = func(ctx context.Context, question string) (bool, error) {
-			_, _ = fmt.Fprintf(stdout, "%s [y/N] ", question)
-			line, err := readLineCtx(ctx, reader)
-			if err != nil && !errors.Is(err, io.EOF) {
-				return false, err
-			}
-			answer := strings.ToLower(strings.TrimSpace(line))
-			return answer == "y" || answer == "yes", nil
-		}
 	}
 	if env.SelfUpdate != nil {
 		env.SelfUpdate(&opts)
