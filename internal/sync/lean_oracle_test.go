@@ -17,7 +17,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	stdsync "sync"
 	"testing"
+	"time"
 
 	"pgregory.net/rapid"
 
@@ -1155,16 +1157,148 @@ func drawLeanEvent(t *rapid.T, cur leanState) leanEvent {
 	}
 }
 
+type leanWorkerResult struct {
+	Runs int            `json:"runs"`
+	Hits map[string]int `json:"hits"`
+}
+
+func flagIsDefault(name string) bool {
+	f := flag.Lookup(name)
+	return f == nil || f.Value.String() == f.DefValue
+}
+
+func rapidSeedUnset() bool {
+	f := flag.Lookup("rapid.seed")
+	return f == nil || f.Value.String() == "0"
+}
+
+func forwardedRapidFlags() []string {
+	var extra []string
+	flag.Visit(func(f *flag.Flag) {
+		if !strings.HasPrefix(f.Name, "rapid.") || f.Name == "rapid.checks" || f.Name == "rapid.seed" {
+			return
+		}
+		extra = append(extra, fmt.Sprintf("-%s=%s", f.Name, f.Value.String()))
+	})
+	return extra
+}
+
+func runLeanDifferentialParallel(t *testing.T, workers, total int) (int, map[string]int) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		exe = os.Args[0]
+	}
+	dir := t.TempDir()
+	baseSeed := uint64(time.Now().UnixNano())
+	if baseSeed == 0 {
+		baseSeed = 1
+	}
+	extraFlags := forwardedRapidFlags()
+	ctx := t.Context()
+	var workerTimeout string
+	if deadline, ok := t.Deadline(); ok {
+		rem := time.Until(deadline)
+		if rem > 15*time.Second {
+			rem -= 10 * time.Second
+		} else if rem > 2*time.Second {
+			rem -= time.Second
+		}
+		if rem > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, rem)
+			defer cancel()
+			workerTimeout = rem.Round(time.Second).String()
+			if workerTimeout == "0s" {
+				workerTimeout = "1s"
+			}
+		}
+	}
+	type outcome struct {
+		out []byte
+		err error
+		res leanWorkerResult
+	}
+	results := make([]outcome, workers)
+	var wg stdsync.WaitGroup
+	for w := range workers {
+		chunk := total / workers
+		if w < total%workers {
+			chunk++
+		}
+		hitsFile := filepath.Join(dir, fmt.Sprintf("worker-%d.json", w))
+		seed := baseSeed + uint64(w)*0x9e3779b97f4a7c15
+		if seed == 0 {
+			seed = uint64(w + 1)
+		}
+		wg.Add(1)
+		go func(idx, checks int, seed uint64, hitsFile string) {
+			defer wg.Done()
+			args := []string{
+				"-test.run=^TestLeanOracleDifferentialWithGoSync$",
+				fmt.Sprintf("-rapid.checks=%d", checks),
+				fmt.Sprintf("-rapid.seed=%d", seed),
+			}
+			if workerTimeout != "" {
+				args = append(args, "-test.timeout="+workerTimeout)
+			}
+			args = append(args, extraFlags...)
+			cmd := exec.CommandContext(ctx, exe, args...)
+			cmd.Env = append(os.Environ(),
+				"ELPORT_LEAN_DIFF_WORKER=1",
+				"ELPORT_LEAN_HITS_FILE="+hitsFile,
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				results[idx] = outcome{out: out, err: err}
+				return
+			}
+			raw, readErr := os.ReadFile(hitsFile)
+			if readErr != nil {
+				results[idx] = outcome{out: out, err: fmt.Errorf("read worker result: %w", readErr)}
+				return
+			}
+			var res leanWorkerResult
+			if unmarshalErr := json.Unmarshal(raw, &res); unmarshalErr != nil {
+				results[idx] = outcome{out: out, err: fmt.Errorf("decode worker result: %w", unmarshalErr)}
+				return
+			}
+			results[idx] = outcome{out: out, res: res}
+		}(w, chunk, seed, hitsFile)
+	}
+	wg.Wait()
+	runs := 0
+	hits := map[string]int{}
+	for w, r := range results {
+		if r.err != nil {
+			t.Fatalf("lean differential worker %d failed: %v\n%s", w, r.err, r.out)
+		}
+		runs += r.res.Runs
+		for k, v := range r.res.Hits {
+			hits[k] += v
+		}
+	}
+	return runs, hits
+}
+
 func TestLeanOracleDifferentialWithGoSync(t *testing.T) {
-	oracle := startLeanOracle(t)
-	if oracle == nil {
+	if leanOracleBin(t) == "" {
 		t.Skip("lean oracle not built; run 'lake build' in spec/lean (ELPORT_REQUIRE_LEAN_ORACLE=1 makes this fatal)")
 	}
+	const defaultChecks = 1000
+	workers := min(runtime.GOMAXPROCS(0), 4)
+	if os.Getenv("ELPORT_LEAN_DIFF_WORKER") == "" && !testing.Short() && workers > 1 &&
+		flagIsDefault("rapid.checks") && rapidSeedUnset() && flagIsDefault("rapid.failfile") {
+		runs, hits := runLeanDifferentialParallel(t, workers, defaultChecks)
+		logAndCheckLeanOutcomes(t, runs, hits)
+		return
+	}
+	oracle := startLeanOracle(t)
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USERPROFILE", t.TempDir())
 	root := t.TempDir()
 	if f := flag.Lookup("rapid.checks"); f != nil && f.Value.String() == f.DefValue && !testing.Short() {
-		_ = f.Value.Set("1000")
+		_ = f.Value.Set(strconv.Itoa(defaultChecks))
 		defer func() { _ = f.Value.Set(f.DefValue) }()
 	}
 	hits := map[string]int{}
@@ -1195,6 +1329,21 @@ func TestLeanOracleDifferentialWithGoSync(t *testing.T) {
 			curJSON = wrapped.State
 		}
 	})
+	if hitsFile := os.Getenv("ELPORT_LEAN_HITS_FILE"); hitsFile != "" {
+		raw, err := json.Marshal(leanWorkerResult{Runs: runs, Hits: hits})
+		if err != nil {
+			t.Fatalf("marshal worker result: %v", err)
+		}
+		if err := os.WriteFile(hitsFile, raw, 0o600); err != nil {
+			t.Fatalf("write worker result: %v", err)
+		}
+		return
+	}
+	logAndCheckLeanOutcomes(t, runs, hits)
+}
+
+func logAndCheckLeanOutcomes(t *testing.T, runs int, hits map[string]int) {
+	t.Helper()
 	var names []string
 	for k := range hits {
 		names = append(names, fmt.Sprintf("%s=%d", k, hits[k]))
