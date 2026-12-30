@@ -3,7 +3,17 @@ name: Vulncheck
 on:
   push:
     branches: [main]
+    paths:
+      - "**.go"
+      - go.mod
+      - go.sum
+      - .github/workflows/vulncheck.yml
   pull_request:
+    paths:
+      - "**.go"
+      - go.mod
+      - go.sum
+      - .github/workflows/vulncheck.yml
   schedule:
     - cron: "0 0 * * 1"
   workflow_dispatch:
@@ -17,15 +27,37 @@ permissions:
 
 jobs:
   govulncheck:
-    # One scan per release build graph; the action installs govulncheck for the runner and scans with this GOOS.
+    # Install govulncheck once and scan all three release GOOS build graphs in parallel.
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        goos: [linux, darwin, windows]
-    env:
-      GOOS: ${{ matrix.goos }}
     steps:
-      - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          cache: false
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+
+      - name: Scan linux, darwin, and windows build graphs in parallel
+        shell: bash
+        run: |
+          set -euo pipefail
+          pids=()
+          for goos in linux darwin windows; do
+            (
+              out="$(GOOS="$goos" govulncheck ./... 2>&1)" || {
+                printf '=== govulncheck (%s) FAILED ===\n%s\n' "$goos" "$out" >&2
+                exit 1
+              }
+              printf '=== govulncheck (%s) ===\n%s\n' "$goos" "$out"
+            ) &
+            pids+=("$!")
+          done
+          status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=1
+          done
+          exit "$status"
