@@ -76,7 +76,6 @@ jobs:
           }
 
   ci:
-    needs: verify
     uses: ./.github/workflows/ci.yml
 
   release:
