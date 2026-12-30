@@ -622,6 +622,72 @@ func TestScanMathTeXEscapesAndBlankLineStops(t *testing.T) {
 	}
 }
 
+func TestScanPlainMath(t *testing.T) {
+	cases := []struct {
+		in    string
+		spans []transclude.MathSpan
+	}{
+		{"plain text without math delimiters", nil},
+		{"\\$5 $a$", []transclude.MathSpan{{Start: 4, End: 7}}},
+		{"\\\\$x$", []transclude.MathSpan{{Start: 2, End: 5}}},
+		{"$\\$x$", []transclude.MathSpan{{Start: 0, End: 5}}},
+		{"${a$}$", []transclude.MathSpan{{Start: 0, End: 6}}},
+		{"$\\text{a $b$} + c$", []transclude.MathSpan{{Start: 0, End: 18}}},
+		{"\\(a + b\\)", []transclude.MathSpan{{Start: 0, End: 9}}},
+		{"\\(a\n\nb\\)", nil},
+		{"\\[a\n\nb\\]", []transclude.MathSpan{{Start: 0, End: 8, Display: true}}},
+		{"$$a\n\nb$$", []transclude.MathSpan{{Start: 0, End: 8, Display: true}}},
+		{"$a\n\nb$", nil},
+		{"$a\n\n$b$", []transclude.MathSpan{{Start: 4, End: 7}}},
+		{"`$a$` [x]($b$)", []transclude.MathSpan{{Start: 1, End: 4}, {Start: 10, End: 13}}},
+	}
+	for _, tc := range cases {
+		if got := transclude.ScanPlainMath(tc.in); !reflect.DeepEqual(got, tc.spans) {
+			t.Errorf("ScanPlainMath(%q) = %+v, want %+v", tc.in, got, tc.spans)
+		}
+	}
+	manyUnclosed := strings.Repeat("$x ", 5000)
+	if got := transclude.ScanPlainMath(manyUnclosed); len(got) != 2500 {
+		t.Fatalf("ScanPlainMath(5000 pairs) = %d spans, want 2500", len(got))
+	}
+	manyOpenBraced := strings.Repeat("${ ", 5000)
+	if got := transclude.ScanPlainMath(manyOpenBraced); len(got) != 0 {
+		t.Fatalf("ScanPlainMath(5000 unclosed braced $) = %d spans, want 0", len(got))
+	}
+}
+
+func TestMarkdownDestinationNestedBracketsAndTitles(t *testing.T) {
+	refs := transclude.Extract("[a](foo[bar](baz))")
+	want := []string{"foo[bar](baz)", "baz"}
+	if len(refs) != len(want) {
+		t.Fatalf("Extract nested brackets = %+v, want %v", refs, want)
+	}
+	for i, w := range want {
+		if refs[i].Path != w {
+			t.Errorf("ref[%d].Path = %q, want %q", i, refs[i].Path, w)
+		}
+	}
+	withTitle := transclude.Extract(`[a](foo[bar](baz) "title") [c](qux)`)
+	wantTitle := []string{"foo[bar](baz)", "qux"}
+	if len(withTitle) != len(wantTitle) {
+		t.Fatalf("Extract nested brackets with title = %+v, want %v", withTitle, wantTitle)
+	}
+	for i, w := range wantTitle {
+		if withTitle[i].Path != w {
+			t.Errorf("withTitle[%d].Path = %q, want %q", i, withTitle[i].Path, w)
+		}
+	}
+	if transclude.HasRawHTML(`[a](foo[bar](baz) "<b>title</b>")`) {
+		t.Fatal("HasRawHTML must mask nested destination with title")
+	}
+	if transclude.HasRawHTML(`[a](foo "<b>title</b>")`) {
+		t.Fatal("HasRawHTML must mask title span")
+	}
+	if !transclude.HasRawHTML("[a](foo[bar](baz))<b>ok</b>") {
+		t.Fatal("HasRawHTML must detect HTML immediately following masked destination")
+	}
+}
+
 func TestResolveNonStrictSymlinkDotDotDanglingAndMissingLeaf(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks need privileges on Windows")

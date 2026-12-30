@@ -622,35 +622,22 @@ func liftRemoteForSync(
 		plan.RemoteSource{Body: strField(saved, "pending_remote"), ContentType: pendingRemoteContentType(saved)},
 	)
 
-	if curCT != 1 {
-		rp := transclude.BarePaths(string(remoteBody))
-		allRaw := mergeUniqueStrings(priorRemoteRaw, rp)
-		reservedUploads := buildReservedCleanPaths(allRaw, explicitAttachments, docDir)
-		reservedEntities := buildReservedCleanPaths(allRaw, nil, docDir)
-		allowTarget := makeRelinkAllowTarget(docDir, baseURL, cfg, revUploads, reservedUploads, reservedEntities)
-		allowUpload := func(u transclude.Upload) bool {
-			fk := foldedLocalRefKey(docDir, transclude.UploadName(u))
-			return fk == "" || !reservedUploads[fk]
+	var (
+		fullServerMD string
+		rp           []string
+	)
+	if curCT == 1 {
+		var err error
+		fullServerMD, err = render.HTMLToMarkdown(string(remoteBody), baseURL)
+		if err != nil {
+			return liftedResult{}, err
 		}
-		relinked := transclude.RelinkTargets(string(remoteBody), written, baseURL, allowTarget)
-		src, used := transclude.ReverseAllowed(relinked, revUploads, baseURL, allowUpload)
-		return liftedResult{
-			source:        src,
-			outgoing:      string(remoteBody),
-			fullSource:    src,
-			fullOutgoing:  string(remoteBody),
-			used:          used,
-			remotePaths:   rp,
-			validDocLinks: written,
-		}, nil
+		rp = mergeUniqueStrings(transclude.BareHTMLPaths(string(remoteBody)), transclude.BarePaths(fullServerMD))
+	} else {
+		fullServerMD = string(remoteBody)
+		rp = transclude.BarePaths(fullServerMD)
 	}
 
-	htmlPaths := transclude.BareHTMLPaths(string(remoteBody))
-	fullServerMD, err := render.HTMLToMarkdown(string(remoteBody), baseURL)
-	if err != nil {
-		return liftedResult{}, err
-	}
-	rp := mergeUniqueStrings(htmlPaths, transclude.BarePaths(fullServerMD))
 	allRaw := mergeUniqueStrings(priorRemoteRaw, rp)
 	reservedUploads := buildReservedCleanPaths(allRaw, explicitAttachments, docDir)
 	reservedEntities := buildReservedCleanPaths(allRaw, nil, docDir)
@@ -665,7 +652,7 @@ func liftRemoteForSync(
 	}
 	fullSrc, fullUsed := localize(fullServerMD)
 
-	if !allowPreserving || !HasBase(saved) || savedBaseContentType(saved) != 1 {
+	if curCT != 1 || !allowPreserving || !HasBase(saved) || savedBaseContentType(saved) != 1 {
 		return liftedResult{
 			source:        fullSrc,
 			outgoing:      fullServerMD,
@@ -689,18 +676,17 @@ func liftRemoteForSync(
 		outgoingBase = currentOutgoing
 	}
 
-	pres, err := render.HTMLToMarkdownPreservingBases(
-		localBase,
-		outgoingBase,
-		currentOutgoing,
-		strField(saved, "remote_base"),
-		string(remoteBody),
-		baseURL,
-		localizeBlock,
-		fullSrc,
-		fullServerMD,
-		true,
-	)
+	pres, err := render.HTMLToMarkdownPreservingBases(render.PreserveInput{
+		LocalBase:       localBase,
+		OutgoingBase:    outgoingBase,
+		CurrentOutgoing: currentOutgoing,
+		RemoteBaseHTML:  strField(saved, "remote_base"),
+		RemoteHTML:      string(remoteBody),
+		BaseURL:         baseURL,
+		LocalizeBlock:   localizeBlock,
+		FullLocalized:   fullSrc,
+		FullOutgoing:    fullServerMD,
+	})
 	if err != nil {
 		return liftedResult{}, err
 	}

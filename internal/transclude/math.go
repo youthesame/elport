@@ -176,12 +176,23 @@ func maskReferenceDestinations(text, baseMask string) string {
 	return string(buf)
 }
 
+func ScanPlainMath(text string) []MathSpan {
+	spans, _ := scanMathString(text)
+	return spans
+}
+
 func ScanMath(text string) ([]MathSpan, []int) {
 	return scanMathWithMask(text, masked(text))
 }
 
 func scanMathWithMask(text, baseMask string) ([]MathSpan, []int) {
-	m := maskReferenceDestinations(text, baseMask)
+	return scanMathString(maskReferenceDestinations(text, baseMask))
+}
+
+func scanMathString(m string) ([]MathSpan, []int) {
+	if !strings.ContainsAny(m, `$(\`) {
+		return nil, nil
+	}
 	ms := newMathScanner(m)
 	var spans []MathSpan
 	var escapedDollars []int

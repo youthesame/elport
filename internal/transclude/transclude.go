@@ -938,10 +938,6 @@ func unwrapWrittenDest(written, family string) string {
 	return unescapeMarkdownDestination(s)
 }
 
-func FormatDestForRef(rawPath string, ref Reference, text string) string {
-	return formatDestForRef(rawPath, ref, text)
-}
-
 func formatDestForRef(rawPath string, ref Reference, text string) string {
 	switch ref.Kind {
 	case "html":

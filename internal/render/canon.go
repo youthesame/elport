@@ -43,133 +43,6 @@ var booleanAttrs = map[string]bool{
 	"required": true, "reversed": true, "selected": true,
 }
 
-type textSpan struct {
-	start int
-	end   int
-}
-
-func isASCIIAlpha(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-}
-
-func isBackslashEscaped(s string, pos int) bool {
-	count := 0
-	for i := pos - 1; i >= 0 && s[i] == '\\'; i-- {
-		count++
-	}
-	return count%2 == 1
-}
-
-func advanceTeXEscape(s string, pos int) int {
-	if pos+1 >= len(s) {
-		return pos + 1
-	}
-	if isASCIIAlpha(s[pos+1]) {
-		j := pos + 1
-		for j < len(s) && isASCIIAlpha(s[j]) {
-			j++
-		}
-		return j
-	}
-	return pos + 2
-}
-
-func hasBlankLineBetween(s string, start, end int) bool {
-	blank := false
-	for i := start; i < end; i++ {
-		switch s[i] {
-		case '\n':
-			if blank {
-				return true
-			}
-			blank = true
-		case ' ', '\t', '\r':
-		default:
-			blank = false
-		}
-	}
-	return false
-}
-
-func findPlainMathEnd(s string, start int, closeSeq string, allowBlankLine bool) int {
-	braces := 0
-	i := start
-	for i < len(s) {
-		if braces == 0 && strings.HasPrefix(s[i:], closeSeq) && !isBackslashEscaped(s, i) {
-			if closeSeq == "$" && i == start {
-				return -1
-			}
-			if !allowBlankLine && hasBlankLineBetween(s, start, i) {
-				return -1
-			}
-			return i
-		}
-		ch := s[i]
-		if ch == '\\' {
-			i = advanceTeXEscape(s, i)
-			continue
-		}
-		if ch == '{' {
-			braces++
-		} else if ch == '}' && braces > 0 {
-			braces--
-		}
-		i++
-	}
-	return -1
-}
-
-func scanPlainMath(s string) []textSpan {
-	if !strings.ContainsAny(s, `$(\`) {
-		return nil
-	}
-	var spans []textSpan
-	pos := 0
-	for pos < len(s) {
-		if s[pos] == '\\' && pos+1 < len(s) && !isBackslashEscaped(s, pos) {
-			switch s[pos+1] {
-			case '$':
-				pos += 2
-				continue
-			case '[':
-				if closeIdx := findPlainMathEnd(s, pos+2, `\]`, true); closeIdx >= 0 {
-					spans = append(spans, textSpan{start: pos, end: closeIdx + 2})
-					pos = closeIdx + 2
-					continue
-				}
-				pos += 2
-				continue
-			case '(':
-				if closeIdx := findPlainMathEnd(s, pos+2, `\)`, false); closeIdx >= 0 {
-					spans = append(spans, textSpan{start: pos, end: closeIdx + 2})
-					pos = closeIdx + 2
-					continue
-				}
-				pos += 2
-				continue
-			}
-		}
-		if s[pos] == '$' && !isBackslashEscaped(s, pos) {
-			if pos+1 < len(s) && s[pos+1] == '$' {
-				if closeIdx := findPlainMathEnd(s, pos+2, "$$", true); closeIdx >= 0 {
-					spans = append(spans, textSpan{start: pos, end: closeIdx + 2})
-					pos = closeIdx + 2
-					continue
-				}
-				pos += 2
-				continue
-			}
-			if closeIdx := findPlainMathEnd(s, pos+1, "$", false); closeIdx >= 0 {
-				spans = append(spans, textSpan{start: pos, end: closeIdx + 1})
-				pos = closeIdx + 1
-				continue
-			}
-		}
-		pos++
-	}
-	return spans
-}
-
 func hasWhiteSpacePre(attrs []xnethtml.Attribute) bool {
 	for _, a := range attrs {
 		if strings.ToLower(a.Key) != "style" {
@@ -230,7 +103,7 @@ func collapseSpaces(s string) string {
 
 func collapseSpacesPreservingMath(s string, trimLeft, trimRight bool) string {
 	norm := strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
-	spans := scanPlainMath(norm)
+	spans := transclude.ScanPlainMath(norm)
 	if len(spans) == 0 {
 		out := collapseSpaces(norm)
 		if trimLeft {
@@ -244,13 +117,13 @@ func collapseSpacesPreservingMath(s string, trimLeft, trimRight bool) string {
 	var b strings.Builder
 	pos := 0
 	for i, sp := range spans {
-		seg := collapseSpaces(norm[pos:sp.start])
+		seg := collapseSpaces(norm[pos:sp.Start])
 		if i == 0 && trimLeft {
 			seg = strings.TrimLeft(seg, " ")
 		}
 		b.WriteString(seg)
-		b.WriteString(norm[sp.start:sp.end])
-		pos = sp.end
+		b.WriteString(norm[sp.Start:sp.End])
+		pos = sp.End
 	}
 	tail := collapseSpaces(norm[pos:])
 	if trimRight {
