@@ -42,6 +42,28 @@ func randomSuffix() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
+func (r *RootDir) createTempFile(rel, prefix string, perm os.FileMode) (string, *os.File, error) {
+	parent := filepath.Dir(rel)
+	for range 16 {
+		suffix, err := randomSuffix()
+		if err != nil {
+			return "", nil, err
+		}
+		candidate := prefix + suffix
+		if parent != "." {
+			candidate = filepath.Join(parent, candidate)
+		}
+		file, err := r.root.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if err == nil {
+			return candidate, file, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", nil, err
+		}
+	}
+	return "", nil, fmt.Errorf("failed to allocate temp file for %s", rel)
+}
+
 func (r *RootDir) AtomicWrite(rel string, data []byte, defaultPerm os.FileMode) error {
 	if r == nil || r.root == nil {
 		return errors.New("root directory is closed")
@@ -62,31 +84,9 @@ func (r *RootDir) AtomicWrite(rel string, data []byte, defaultPerm os.FileMode) 
 		return err
 	}
 
-	parent := filepath.Dir(rel)
-	base := filepath.Base(rel)
-	var tmpRel string
-	var f *os.File
-	for range 16 {
-		suffix, err := randomSuffix()
-		if err != nil {
-			return err
-		}
-		candidate := "." + base + "." + suffix
-		if parent != "." {
-			candidate = filepath.Join(parent, candidate)
-		}
-		file, err := r.root.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err == nil {
-			tmpRel = candidate
-			f = file
-			break
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return err
-		}
-	}
-	if f == nil {
-		return fmt.Errorf("failed to allocate temp file for %s", rel)
+	tmpRel, f, err := r.createTempFile(rel, "."+filepath.Base(rel)+".", 0o600)
+	if err != nil {
+		return err
 	}
 
 	cleanup := true
@@ -163,30 +163,9 @@ func (r *RootDir) WriteNewNoClobber(rel string, data []byte, perm os.FileMode) e
 		return err
 	}
 
-	parent := filepath.Dir(rel)
-	var tmpRel string
-	var f *os.File
-	for range 16 {
-		suffix, err := randomSuffix()
-		if err != nil {
-			return err
-		}
-		candidate := ".elport-" + suffix
-		if parent != "." {
-			candidate = filepath.Join(parent, candidate)
-		}
-		file, err := r.root.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-		if err == nil {
-			tmpRel = candidate
-			f = file
-			break
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return err
-		}
-	}
-	if f == nil {
-		return fmt.Errorf("failed to allocate temp file for %s", rel)
+	tmpRel, f, err := r.createTempFile(rel, ".elport-", perm)
+	if err != nil {
+		return err
 	}
 	defer func() { _ = r.root.Remove(tmpRel) }()
 

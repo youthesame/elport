@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,7 +25,6 @@ import (
 )
 
 type writeFakeAPI struct {
-	root       string
 	me         map[string]any
 	info       map[string]any
 	entities   map[string]map[string]any
@@ -61,7 +59,6 @@ type writeFakeAPI struct {
 
 func newWriteFakeAPI() *writeFakeAPI {
 	return &writeFakeAPI{
-		root:         "https://e.example",
 		me:           map[string]any{"userid": json.Number("1"), "team": json.Number("7")},
 		info:         map[string]any{"elabftw_version": "5.1.0"},
 		entities:     map[string]map[string]any{},
@@ -73,8 +70,6 @@ func newWriteFakeAPI() *writeFakeAPI {
 		nextUploadID: 100,
 	}
 }
-
-func (f *writeFakeAPI) Root() string { return f.root }
 
 func (f *writeFakeAPI) Me(context.Context) (map[string]any, error) {
 	f.calls = append(f.calls, "me")
@@ -244,11 +239,6 @@ func (f *writeFakeAPI) Categories(_ context.Context, _ any, entity string) ([]ma
 func (f *writeFakeAPI) Statuses(_ context.Context, _ any, entity string) ([]map[string]any, error) {
 	f.calls = append(f.calls, "statuses")
 	return f.statuses[entity], nil
-}
-
-func (f *writeFakeAPI) Search(context.Context, string, url.Values) ([]map[string]any, error) {
-	f.calls = append(f.calls, "search")
-	return nil, nil
 }
 
 func (f *writeFakeAPI) callCountsSince(start int) map[string]int {
@@ -500,9 +490,39 @@ func TestPushPermissionsWideningAndNarrowingOrder(t *testing.T) {
 		t.Fatalf("expected no writes before confirmation, patches=%d uploaded=%d", len(api.patches), len(api.uploaded))
 	}
 
+	var asked string
+	if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{
+		WorkDir: dir,
+		Confirm: func(_ context.Context, q string) (bool, error) {
+			asked = q
+			return false, nil
+		},
+	}, &out, &errBuf); err == nil || err.Error() != "permission widening cancelled" {
+		t.Fatalf("expected cancellation error, got: %v", err)
+	}
+	if !strings.Contains(asked, "write → account") || len(api.patches) != 0 {
+		t.Fatalf("unexpected confirm state: asked=%q patches=%d", asked, len(api.patches))
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	confirmCalled := false
+	if _, err := sync.Push(canceledCtx, docPath, api, testConfig(), sync.PushOptions{
+		WorkDir: dir,
+		Confirm: func(context.Context, string) (bool, error) {
+			confirmCalled = true
+			return true, nil
+		},
+	}, &out, &errBuf); !errors.Is(err, context.Canceled) || confirmCalled {
+		t.Fatalf("canceled context must fail before calling Confirm: err=%v called=%v", err, confirmCalled)
+	}
+
 	api.calls = nil
-	if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{AssumeYes: true, WorkDir: dir}, &out, &errBuf); err != nil {
-		t.Fatalf("Push with --yes failed: %v", err)
+	if _, err := sync.Push(context.Background(), docPath, api, testConfig(), sync.PushOptions{
+		WorkDir: dir,
+		Confirm: func(context.Context, string) (bool, error) { return true, nil },
+	}, &out, &errBuf); err != nil {
+		t.Fatalf("Push with Confirm acceptance failed: %v", err)
 	}
 	firstPatch, firstUpload := -1, -1
 	for i, c := range api.calls {
@@ -1877,7 +1897,7 @@ func TestStatusReportsMetadataTagsAndFormatSwitchWithoutCatalogCalls(t *testing.
 		if err := os.WriteFile(docPath, []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := sync.MarkCreated("https://e.example", "experiments", 51, false, docPath, 1); err != nil {
+		if err := sync.MarkCreated("https://e.example", "experiments", 51, docPath, 1); err != nil {
 			t.Fatal(err)
 		}
 		api := newWriteFakeAPI()

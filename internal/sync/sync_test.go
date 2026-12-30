@@ -5,8 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,7 +19,6 @@ import (
 )
 
 type fakeAPI struct {
-	root       string
 	entities   map[string]map[string]any
 	uploads    map[string][]map[string]any
 	downloads  map[int][]byte
@@ -32,7 +29,6 @@ type fakeAPI struct {
 	uploadsErr error
 }
 
-func (f *fakeAPI) Root() string                                 { return f.root }
 func (f *fakeAPI) Me(context.Context) (map[string]any, error)   { return nil, nil }
 func (f *fakeAPI) Info(context.Context) (map[string]any, error) { return f.info, nil }
 func (f *fakeAPI) Create(context.Context, string, string, int) (map[string]any, error) {
@@ -51,13 +47,6 @@ func (f *fakeAPI) Categories(context.Context, any, string) ([]map[string]any, er
 }
 func (f *fakeAPI) Statuses(context.Context, any, string) ([]map[string]any, error) {
 	return nil, nil
-}
-func (f *fakeAPI) Search(context.Context, string, url.Values) ([]map[string]any, error) {
-	return nil, nil
-}
-
-func keyFor(entity string, eid int) string {
-	return entity + "/" + json.Number(string(rune('0'+eid))).String()
 }
 
 func entKey(entity string, eid int) string {
@@ -166,7 +155,6 @@ func TestStatusDiffFetchViewSnapshotAndComments(t *testing.T) {
 	}
 
 	api := &fakeAPI{
-		root: baseURL,
 		info: map[string]any{"elabftw_version": "6.0.9"},
 		entities: map[string]map[string]any{
 			entKey("experiments", 5): {

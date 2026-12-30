@@ -477,3 +477,78 @@ func TestTransportCacheReusesConnectionsUntilTrustInputsChange(t *testing.T) {
 	}
 	waitClosed("missing CA bundle")
 }
+
+func TestClientNewLazyDefersResolutionAndSharesCaches(t *testing.T) {
+	var meCalls, infoCalls, catCalls, statCalls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/users/me":
+			meCalls.Add(1)
+			_, _ = w.Write([]byte(`{"userid":7,"team":3}`))
+		case "/api/v2/info":
+			infoCalls.Add(1)
+			_, _ = w.Write([]byte(`{"elabftw_version":"6.0.9"}`))
+		case "/api/v2/teams/3/experiments_categories":
+			catCalls.Add(1)
+			_, _ = w.Write([]byte(`[{"id":5,"title":"Assay"}]`))
+		case "/api/v2/teams/3/experiments_status":
+			statCalls.Add(1)
+			_, _ = w.Write([]byte(`[{"id":6,"title":"Running"}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	real := tlsClientForServer(t, srv, "1-key")
+	var resolves atomic.Int32
+	newWrapped := func() *client.Client {
+		return client.NewLazy(func() (*client.Client, error) {
+			resolves.Add(1)
+			return real, nil
+		})
+	}
+	lazyA := newWrapped()
+	lazyB := newWrapped()
+	if got := resolves.Load(); got != 0 {
+		t.Fatalf("NewLazy resolved eagerly (%d times)", got)
+	}
+
+	ctx := context.Background()
+	for _, c := range []*client.Client{lazyA, lazyB, lazyA} {
+		if _, err := c.Me(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Info(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Categories(ctx, 3, "experiments"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Statuses(ctx, 3, "experiments"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := resolves.Load(); got != 2 {
+		t.Fatalf("each lazy wrapper must resolve once, got %d", got)
+	}
+	if meCalls.Load() != 1 || infoCalls.Load() != 1 || catCalls.Load() != 1 || statCalls.Load() != 1 {
+		t.Fatalf("lazy wrappers sharing a resolved client must share caches: me=%d info=%d cat=%d stat=%d", meCalls.Load(), infoCalls.Load(), catCalls.Load(), statCalls.Load())
+	}
+
+	var errCalls atomic.Int32
+	boom := errors.New("missing credentials")
+	failing := client.NewLazy(func() (*client.Client, error) {
+		errCalls.Add(1)
+		return nil, boom
+	})
+	if _, err := failing.Get(ctx, "experiments", 1); !errors.Is(err, boom) {
+		t.Fatalf("Get err = %v, want %v", err, boom)
+	}
+	if _, err := failing.Me(ctx); !errors.Is(err, boom) {
+		t.Fatalf("Me err = %v, want %v", err, boom)
+	}
+	if got := errCalls.Load(); got != 1 {
+		t.Fatalf("failing resolver called %d times, want 1", got)
+	}
+}

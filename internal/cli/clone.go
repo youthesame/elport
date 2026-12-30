@@ -85,7 +85,7 @@ func runNew(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env
 	if err := requireWritable(data, "create a remote entity"); err != nil {
 		return err
 	}
-	resolvedProfile, c, err := resolveClient(data, cmd.Profile, "", stderr, env)
+	resolvedProfile, c, err := resolveClientCached(data, cmd.Profile, "", stderr, env, nil)
 	if err != nil {
 		return err
 	}
@@ -120,7 +120,7 @@ func runNew(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env
 		return err
 	}
 	defer unlockState()
-	if err := sync.MarkCreated(c.Root(), cmd.Entity, eid, false, outPath, targetCT); err != nil {
+	if err := sync.MarkCreated(c.Root(), cmd.Entity, eid, outPath, targetCT); err != nil {
 		return err
 	}
 	current, err := os.ReadFile(outPath)
@@ -150,45 +150,28 @@ func runNew(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env
 	return nil
 }
 
-func cloneTo(
-	ctx context.Context,
-	target, explicitEntity, outPath, profile string,
-	existingClient *client.Client,
-	existingData *config.Data,
-	existingProfile string,
-	stdout, stderr io.Writer,
-	env Env,
-) (string, error) {
+func checkCloneOutput(outPath string) error {
 	if _, err := os.Lstat(outPath); err == nil {
-		return "", fmt.Errorf("output already exists: %s", outPath)
+		return fmt.Errorf("output already exists: %s", outPath)
 	}
 	parent := filepath.Dir(outPath)
 	if info, err := os.Stat(parent); err != nil || !info.IsDir() {
-		return "", fmt.Errorf("output parent does not exist: %s", parent)
+		return fmt.Errorf("output parent does not exist: %s", parent)
 	}
-	data := existingData
-	c := existingClient
-	resolvedProfile := existingProfile
-	if c == nil || data == nil {
-		wd, err := env.workDir()
-		if err != nil {
-			return "", err
-		}
-		data, err = config.Load(wd, parent, stderr)
-		if err != nil {
-			return "", err
-		}
-		resolvedProfile, c, err = resolveClient(data, profile, "", stderr, env)
-		if err != nil {
-			return "", err
-		}
-	}
-	defaultEntity, err := configuredEntity(explicitEntity, data)
-	if err != nil {
-		return "", err
-	}
-	entity, eid, err := parseRemoteTarget(target, explicitEntity, defaultEntity, c)
-	if err != nil {
+	return nil
+}
+
+func cloneEntity(
+	ctx context.Context,
+	c *client.Client,
+	data *config.Data,
+	entity string,
+	eid int,
+	outPath string,
+	profileName string,
+	stdout, stderr io.Writer,
+) (string, error) {
+	if err := checkCloneOutput(outPath); err != nil {
 		return "", err
 	}
 	basePath, err := state.Path(c.Root(), entity, strconv.Itoa(eid))
@@ -205,7 +188,7 @@ func cloneTo(
 	meta := frontmatter.NewMeta()
 	meta.Set("id", eid)
 	meta.Set("entity", entity)
-	meta.Set("profile", resolvedProfile)
+	meta.Set("profile", profileName)
 	initialContent := frontmatter.Render(meta, "")
 	if err := sync.WriteNewDocNoClobber(outPath, initialContent); err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -213,7 +196,7 @@ func cloneTo(
 		}
 		return "", err
 	}
-	if _, err := sync.Pull(ctx, outPath, c, data, profile, stdout, stderr); err != nil {
+	if _, err := sync.Pull(ctx, outPath, c, data, profileName, stdout, stderr); err != nil {
 		if _, serr := os.Stat(basePath); errors.Is(serr, os.ErrNotExist) {
 			if current, rerr := os.ReadFile(outPath); rerr == nil && bytes.Equal(current, []byte(initialContent)) {
 				_ = os.Remove(outPath)
@@ -222,6 +205,34 @@ func cloneTo(
 		return "", err
 	}
 	return "cloned", nil
+}
+
+func cloneOne(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env) error {
+	if err := checkCloneOutput(cmd.Output); err != nil {
+		return err
+	}
+	wd, err := env.workDir()
+	if err != nil {
+		return err
+	}
+	data, err := config.Load(wd, filepath.Dir(cmd.Output), stderr)
+	if err != nil {
+		return err
+	}
+	profileName, c, err := resolveClientCached(data, cmd.Profile, "", stderr, env, nil)
+	if err != nil {
+		return err
+	}
+	defaultEntity, err := configuredEntity(cmd.Entity, data)
+	if err != nil {
+		return err
+	}
+	entity, eid, err := parseRemoteTarget(cmd.ID, cmd.Entity, defaultEntity, c)
+	if err != nil {
+		return err
+	}
+	_, err = cloneEntity(ctx, c, data, entity, eid, cmd.Output, profileName, stdout, stderr)
+	return err
 }
 
 type presentKey struct {
@@ -250,7 +261,7 @@ func runCloneAll(ctx context.Context, cmd *Command, stdout, stderr io.Writer, en
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return ExitError
 	}
-	profileName, c, err := resolveClient(data, cmd.Profile, "", stderr, env)
+	profileName, c, err := resolveClientCached(data, cmd.Profile, "", stderr, env, nil)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return ExitError
@@ -364,7 +375,7 @@ func runCloneAll(ctx context.Context, cmd *Command, stdout, stderr io.Writer, en
 						return "", err
 					}
 				}
-				res, err := cloneTo(ctx, eidStr, entity, docPath, profileName, c, data, profileName, &capOut, &capErr, env)
+				res, err := cloneEntity(ctx, c, data, entity, eid, docPath, profileName, &capOut, &capErr)
 				if err != nil {
 					if _, berr := os.Stat(basePath); errors.Is(berr, os.ErrNotExist) {
 						_ = os.Remove(directory)
@@ -387,11 +398,7 @@ func runCloneAll(ctx context.Context, cmd *Command, stdout, stderr io.Writer, en
 				_, _ = fmt.Fprintf(stdout, "%s %s  %s  %s\n", m, docPath, ident, summary)
 				taken[dirName] = true
 			}
-			for _, line := range strings.Split(strings.TrimSuffix(capErr.String(), "\n"), "\n") {
-				if line != "" {
-					_, _ = fmt.Fprintf(stderr, "    %s\n", line)
-				}
-			}
+			flushIndentedStderr(stderr, capErr.String())
 			if ctx.Err() != nil {
 				interrupted = true
 				break
@@ -399,18 +406,7 @@ func runCloneAll(ctx context.Context, cmd *Command, stdout, stderr io.Writer, en
 		}
 	}
 
-	var tally []string
-	for _, item := range []struct {
-		m string
-		w string
-	}{{"✓", "done"}, {"·", sync.UpToDate}, {"*", "to sync"}, {"!", "missing"}, {"✗", "failed"}} {
-		if counts[item.m] > 0 {
-			tally = append(tally, fmt.Sprintf("%d %s", counts[item.m], item.w))
-		}
-	}
-	if len(tally) > 0 {
-		_, _ = fmt.Fprintln(stdout, strings.Join(tally, ", "))
-	}
+	writeBatchTally(stdout, counts, 0)
 	if interrupted || counts["✗"] > 0 {
 		return ExitError
 	}
@@ -425,7 +421,7 @@ func runClone(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env E
 	if cmd.HasAll {
 		return runCloneAll(ctx, cmd, stdout, stderr, env)
 	}
-	if _, err := cloneTo(ctx, cmd.ID, cmd.Entity, cmd.Output, cmd.Profile, nil, nil, "", stdout, stderr, env); err != nil {
+	if err := cloneOne(ctx, cmd, stdout, stderr, env); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return ExitError
 	}

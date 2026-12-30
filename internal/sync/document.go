@@ -112,7 +112,7 @@ func SaveState(baseURL, entity string, eid int, docPath string, data map[string]
 	return state.Save(baseURL, entity, strconv.Itoa(eid), out)
 }
 
-func MarkCreated(baseURL, entity string, eid int, bodySent bool, docPath string, contentType int) error {
+func MarkCreated(baseURL, entity string, eid int, docPath string, contentType int) error {
 	if contentType != 1 && contentType != 2 {
 		contentType = 1
 	}
@@ -122,7 +122,7 @@ func MarkCreated(baseURL, entity string, eid int, bodySent bool, docPath string,
 		"meta_base":      map[string]any{},
 		"content_type":   contentType,
 		"pending_create": true,
-		"body_sent":      bodySent,
+		"body_sent":      false,
 	})
 }
 

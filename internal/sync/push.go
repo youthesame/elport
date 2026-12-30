@@ -1,7 +1,6 @@
 package sync
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -25,8 +25,7 @@ type PushOptions struct {
 	DryRun    bool
 	Force     bool
 	AssumeYes bool
-	Stdin     io.Reader
-	CanPrompt bool
+	Confirm   func(ctx context.Context, question string) (bool, error)
 	WorkDir   string
 }
 
@@ -111,44 +110,27 @@ func writtenLinks(refs []transclude.Reference, body string, urls map[string]stri
 	return record
 }
 
-func confirmPrompt(ctx context.Context, what, detail, question string, opts PushOptions, stdout io.Writer) error {
+func confirmPrompt(ctx context.Context, what, detail, question string, opts PushOptions) error {
 	if opts.AssumeYes {
 		return nil
 	}
-	if !opts.CanPrompt || opts.Stdin == nil {
+	if opts.Confirm == nil {
 		return fmt.Errorf("%s requires confirmation (%s); re-run with --yes only if that is intended", what, detail)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(stdout, "%s [y/N] ", question)
-	type readResult struct {
-		line string
-		err  error
+	ok, err := opts.Confirm(ctx, question)
+	if err != nil {
+		return err
 	}
-	ch := make(chan readResult, 1)
-	go func() {
-		reader := bufio.NewReader(opts.Stdin)
-		line, err := reader.ReadString('\n')
-		ch <- readResult{line: line, err: err}
-	}()
-	var answer string
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case res := <-ch:
-		if res.err != nil && !errors.Is(res.err, io.EOF) {
-			return res.err
-		}
-		answer = strings.ToLower(strings.TrimSpace(res.line))
-	}
-	if answer != "y" && answer != "yes" {
+	if !ok {
 		return fmt.Errorf("%s cancelled", what)
 	}
 	return nil
 }
 
-func confirmLargeUploads(ctx context.Context, paths []plan.ApprovedUploadPath, opts PushOptions, stdout io.Writer) error {
+func confirmLargeUploads(ctx context.Context, paths []plan.ApprovedUploadPath, opts PushOptions) error {
 	var large []string
 	for _, ap := range paths {
 		info, err := os.Stat(ap.Path())
@@ -163,10 +145,10 @@ func confirmLargeUploads(ctx context.Context, paths []plan.ApprovedUploadPath, o
 		return nil
 	}
 	names := strings.Join(large, ", ")
-	return confirmPrompt(ctx, "large upload", names, fmt.Sprintf("upload large file(s) %s?", names), opts, stdout)
+	return confirmPrompt(ctx, "large upload", names, fmt.Sprintf("upload large file(s) %s?", names), opts)
 }
 
-func confirmPermissionWidening(ctx context.Context, changes []PermissionChange, opts PushOptions, stdout io.Writer) error {
+func confirmPermissionWidening(ctx context.Context, changes []PermissionChange, opts PushOptions) error {
 	var parts []string
 	for _, ch := range changes {
 		if ch.Target >= 40 && ch.Target > ch.Current {
@@ -177,7 +159,7 @@ func confirmPermissionWidening(ctx context.Context, changes []PermissionChange, 
 		return nil
 	}
 	summary := strings.Join(parts, ", ")
-	return confirmPrompt(ctx, "permission widening", summary, fmt.Sprintf("%s: leave the team?", summary), opts, stdout)
+	return confirmPrompt(ctx, "permission widening", summary, fmt.Sprintf("%s: leave the team?", summary), opts)
 }
 
 func hasIndividualGrants(remoteDoc map[string]any, field string) bool {
@@ -539,11 +521,11 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		if modeSwitching {
 			detail := fmt.Sprintf("%s → %s", contentTypeName(curCT), contentTypeName(targetCT))
 			question := fmt.Sprintf("switch %s/%d from %s to %s?", doc.Entity, doc.ID, contentTypeName(curCT), contentTypeName(targetCT))
-			if err := confirmPrompt(ctx, "format switch", detail, question, opts, stdout); err != nil {
+			if err := confirmPrompt(ctx, "format switch", detail, question, opts); err != nil {
 				return "", err
 			}
 		}
-		if err := confirmPermissionWidening(ctx, permChanges, opts, stdout); err != nil {
+		if err := confirmPermissionWidening(ctx, permChanges, opts); err != nil {
 			return "", err
 		}
 		if doc.HasID {
@@ -647,7 +629,7 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		return "dry run", nil
 	}
 
-	if err := confirmLargeUploads(ctx, newUploads, opts, stdout); err != nil {
+	if err := confirmLargeUploads(ctx, newUploads, opts); err != nil {
 		return "", err
 	}
 
@@ -672,7 +654,7 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 			return "", lerr
 		}
 		defer unlockNew()
-		if err := MarkCreated(baseURL, doc.Entity, eid, false, docPath, targetCT); err != nil {
+		if err := MarkCreated(baseURL, doc.Entity, eid, docPath, targetCT); err != nil {
 			return "", fmt.Errorf("created %s/%d, but failed to save local state: %w", doc.Entity, eid, err)
 		}
 		meta.Set("id", eid)
@@ -806,7 +788,7 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		}
 	}
 	selectedURLs := selectedAttachmentURLs(approved, urls)
-	attachmentsMatch := targetCT != 1 || stringSlicesEqual(selectedURLs, savedStringList(saved, "attachment_urls"))
+	attachmentsMatch := targetCT != 1 || slices.Equal(selectedURLs, savedStringList(saved, "attachment_urls"))
 	unchanged := (adopted && len(newUploads) == 0 && payloadMatchesRemote) ||
 		(hasBase &&
 			!pendingCreate &&
