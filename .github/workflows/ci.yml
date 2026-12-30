@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_call: # release-go.yml gates publishing on these checks.
 
 # Cancel superseded runs on the same ref.
@@ -51,11 +52,11 @@ jobs:
               echo "release_snapshot=true"
             } >> "$GITHUB_OUTPUT"
           }
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [ "${{ github.event_name }}" != "pull_request" ] || [ "${FORCE_CROSS_OS:-false}" = "true" ]; then
             run_all
             exit 0
           fi
-          if ! files="$(git diff --name-only HEAD^1 HEAD 2>/dev/null)" || [ -z "$files" ]; then
+          if ! files="$(git diff --name-only --no-renames HEAD^1 HEAD 2>/dev/null)" || [ -z "$files" ]; then
             run_all
             exit 0
           fi
@@ -66,10 +67,17 @@ jobs:
           release_snapshot=false
           while IFS= read -r f; do
             case "$f" in
+              internal/help/*.md)
+                go=true; contract=true; release_snapshot=true
+                ;;
+              AGENTS.md|README.md|README_JA.md)
+                go=true
+                ;;
               *.md|docs/*|skills/*|.pre-commit-config.yaml|.gitignore|LICENSE*)
                 ;;
               .github/workflows/ci.yml|go.mod|go.sum)
-                go=true; go_cross_os=true; lean=true; contract=true; release_snapshot=true
+                run_all
+                exit 0
                 ;;
               spec/lean/*|testdata/lean/*)
                 go=true; lean=true
@@ -83,13 +91,13 @@ jobs:
               .goreleaser.yml)
                 release_snapshot=true
                 ;;
-              *_windows.go|*_darwin.go|*_unix.go|internal/fsx/*|internal/state/*|internal/config/*|internal/selfupdate/*)
-                go=true; go_cross_os=true; contract=true; release_snapshot=true
-                case "$f" in
-                  internal/state/*) lean=true ;;
-                esac
+              *_windows.go|*_darwin.go|*_unix.go|*_windows_test.go|*_darwin_test.go|*_unix_test.go|internal/fsx/*|internal/state/*|internal/config/*|internal/sync/merge.go|internal/sync/document.go|internal/transclude/transclude.go)
+                go=true; go_cross_os=true; lean=true; contract=true; release_snapshot=true
                 ;;
-              internal/sync/*|internal/frontmatter/*|internal/plan/*|internal/render/*|internal/transclude/*)
+              internal/selfupdate/*)
+                go=true; go_cross_os=true; contract=true; release_snapshot=true
+                ;;
+              internal/sync/*|internal/frontmatter/*|internal/plan/*|internal/render/*|internal/transclude/*|internal/client/*)
                 go=true; lean=true; contract=true; release_snapshot=true
                 ;;
               *.go|internal/*|cmd/*|testdata/*)
@@ -102,9 +110,6 @@ jobs:
                 ;;
             esac
           done <<< "$files"
-          if [ "${FORCE_CROSS_OS:-false}" = "true" ]; then
-            go_cross_os=true
-          fi
           os_matrix='["ubuntu-latest"]'
           if [ "$go_cross_os" = "true" ]; then
             os_matrix="$all_os"
