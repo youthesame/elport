@@ -112,17 +112,22 @@ jobs:
         with:
           go-version: stable
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.elan
-          key: ${{ runner.os }}-elan-${{ hashFiles('spec/lean/lean-toolchain') }}
-
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Lean build cache
+        id: lake-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: spec/lean/.lake
           key: lean-lake-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('spec/lean/lean-toolchain', 'spec/lean/lakefile.toml', 'spec/lean/lake-manifest.json', 'spec/lean/*.lean', 'spec/lean/**/*.lean') }}
 
+      - name: Restore elan toolchain (on Lean cache miss)
+        if: steps.lake-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.elan
+          key: ${{ runner.os }}-elan-${{ hashFiles('spec/lean/lean-toolchain') }}
+
       - name: install elan
+        if: steps.lake-cache.outputs.cache-hit != 'true'
         run: |
           if [ ! -x "$HOME/.elan/bin/lake" ]; then
             curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --no-modify-path --default-toolchain "$(cat spec/lean/lean-toolchain)"
@@ -130,6 +135,7 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: lake build (kernel, proofs, oracle)
+        if: steps.lake-cache.outputs.cache-hit != 'true'
         run: (cd spec/lean && lake build)
 
       - name: Lean oracle differential and trace replay
