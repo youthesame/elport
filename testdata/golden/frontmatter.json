@@ -90,9 +90,13 @@
     {
       "name": "lone_cr_after_closer",
       "input": "---\nid: 7\n---\rBody\n",
-      "meta": {},
-      "key_order": [],
-      "body": "---\nid: 7\n---\rBody\n"
+      "meta": {
+        "id": 7
+      },
+      "key_order": [
+        "id"
+      ],
+      "body": "Body\n"
     },
     {
       "name": "trailing_spaces_on_delims",
@@ -256,15 +260,15 @@
       "body": "Body\n"
     },
     {
-      "name": "yaml_1_1_yes_no_on_off",
+      "name": "yaml_1_2_yes_no_on_off",
       "input": "---\ntitle: yes\nprofile: on\ntags: [no, off, 017, ~]\n---\nBody\n",
       "meta": {
-        "title": "True",
-        "profile": "True",
+        "title": "yes",
+        "profile": "on",
         "tags": [
-          false,
-          false,
-          15,
+          "no",
+          "off",
+          17,
           null
         ]
       },

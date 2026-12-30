@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	"pgregory.net/rapid"
@@ -101,7 +103,7 @@ func TestFrontmatterGoldenParse(t *testing.T) {
 			if body != tc.Body {
 				t.Errorf("body = %q, want %q", body, tc.Body)
 			}
-			if !frontmatter.KeysEqual(meta.Order, tc.KeyOrder) {
+			if !slices.Equal(meta.Order, tc.KeyOrder) {
 				t.Errorf("key_order = %v, want %v", meta.Order, tc.KeyOrder)
 			}
 			gotMeta := normalizeJSONNumbers(meta.Values)
@@ -213,23 +215,90 @@ func TestFrontmatterRenderParseRoundTripRapid(t *testing.T) {
 	})
 }
 
-func TestFrontmatterYAML11EdgeCasesAndUTF8Validation(t *testing.T) {
-
-	if _, _, err := frontmatter.Parse("---\nid: 08\n---\nBody\n"); err == nil {
-		t.Error("expected id: 08 to be rejected as string, not int")
+func TestFrontmatterYAML12EdgeCasesAndUTF8Validation(t *testing.T) {
+	meta, _, err := frontmatter.Parse("---\nid: 017\n---\nBody\n")
+	if err != nil {
+		t.Fatalf("id: 017 failed: %v", err)
 	}
-	meta, _, err := frontmatter.Parse("---\nattachments: 08\n---\nBody\n")
+	if meta.Values["id"] != 17 {
+		t.Errorf("id: 017 = %#v, want 17", meta.Values["id"])
+	}
+	meta, _, err = frontmatter.Parse("---\nid: !!int 017\n---\nBody\n")
+	if err != nil {
+		t.Fatalf("id: !!int 017 failed: %v", err)
+	}
+	if meta.Values["id"] != 17 {
+		t.Errorf("id: !!int 017 = %#v, want 17", meta.Values["id"])
+	}
+	meta, _, err = frontmatter.Parse("---\ntitle: true\nprofile: false\ntags: [y, n, yes, no, on, off, 017, 0o17, 08, 0x10, 0b101, 1_000, true, false, ~]\n---\nBody\n")
+	if err != nil {
+		t.Fatalf("yaml 1.2 scalars failed: %v", err)
+	}
+	if meta.Values["title"] != "true" || meta.Values["profile"] != "false" {
+		t.Errorf("title/profile = (%#v, %#v), want (\"true\", \"false\")", meta.Values["title"], meta.Values["profile"])
+	}
+	wantTags := []any{"y", "n", "yes", "no", "on", "off", 17, 15, 8, 16, 5, 1000, true, false, nil}
+	if !reflect.DeepEqual(meta.Values["tags"], wantTags) {
+		t.Errorf("tags = %#v, want %#v", meta.Values["tags"], wantTags)
+	}
+	meta, _, err = frontmatter.Parse("---\ntitle: 5.0\nprofile: 1.0\n---\nBody\n")
+	if err != nil {
+		t.Fatalf("title: 5.0 / profile: 1.0 failed: %v", err)
+	}
+	if meta.Values["title"] != "5.0" || meta.Values["profile"] != "1.0" {
+		t.Errorf("title/profile = (%#v, %#v), want (\"5.0\", \"1.0\")", meta.Values["title"], meta.Values["profile"])
+	}
+	meta, _, err = frontmatter.Parse("---\ntitle: 08\n---\nBody\n")
+	if err != nil {
+		t.Fatalf("title: 08 failed: %v", err)
+	}
+	if meta.Values["title"] != "08" {
+		t.Errorf("title: 08 = %#v, want \"08\"", meta.Values["title"])
+	}
+	meta, _, err = frontmatter.Parse("---\ntitle: 1234567.0\n---\nBody\n")
+	if err != nil {
+		t.Fatalf("title: 1234567.0 failed: %v", err)
+	}
+	if meta.Values["title"] != "1234567.0" {
+		t.Errorf("title: 1234567.0 = %#v, want \"1234567.0\"", meta.Values["title"])
+	}
+	if _, _, err := frontmatter.Parse("---\ntitle: [a]\n---\nBody\n"); err == nil {
+		t.Error("expected non-scalar title to be rejected")
+	}
+	if _, _, err := frontmatter.Parse("---\ntitle: !!binary ZGF0YQ==\n---\nBody\n"); err == nil {
+		t.Error("expected !!binary title to be rejected")
+	}
+	meta, _, err = frontmatter.Parse("---\nattachments: '08'\n---\nBody\n")
+	if err != nil {
+		t.Fatalf("attachments: '08' failed: %v", err)
+	}
+	if !reflect.DeepEqual(meta.Values["attachments"], []string{"08"}) {
+		t.Errorf("attachments: '08' = %#v, want [\"08\"]", meta.Values["attachments"])
+	}
+	meta, _, err = frontmatter.Parse("---\nattachments: 08\n---\nBody\n")
 	if err != nil {
 		t.Fatalf("attachments: 08 failed: %v", err)
 	}
 	if !reflect.DeepEqual(meta.Values["attachments"], []string{"08"}) {
 		t.Errorf("attachments: 08 = %#v, want [\"08\"]", meta.Values["attachments"])
 	}
+	if _, _, err := frontmatter.Parse("---\nattachments: 5.0\n---\nBody\n"); err == nil {
+		t.Error("expected float in attachments to be rejected")
+	}
 	if _, _, err := frontmatter.Parse("---\nattachments: !!binary ZGF0YS5jc3Y=\n---\nBody\n"); err == nil {
 		t.Error("expected !!binary in attachments to be rejected")
 	}
-	if _, _, err := frontmatter.Parse("---\ntrue: 1\n1: 2\n---\nBody\n"); err == nil {
-		t.Error("expected duplicate key between true and 1 to be rejected")
+	if _, _, err := frontmatter.Parse("---\ntrue: 1\n1: 2\n---\nBody\n"); err == nil || !strings.Contains(err.Error(), "unknown front matter key") {
+		t.Errorf("expected true and 1 to be distinct unknown keys, got %v", err)
+	}
+	if _, _, err := frontmatter.Parse("---\ntrue: 1\n'true': 2\n---\nBody\n"); err == nil || !strings.Contains(err.Error(), "duplicate key") {
+		t.Errorf("expected duplicate key between true and 'true', got %v", err)
+	}
+	if _, _, err := frontmatter.Parse("---\nnull: 1\n~: 2\n---\nBody\n"); err == nil || !strings.Contains(err.Error(), "duplicate key") {
+		t.Errorf("expected duplicate key between null and ~, got %v", err)
+	}
+	if _, _, err := frontmatter.Parse("---\n[1, 2]: x\n---\nBody\n"); err == nil || !strings.Contains(err.Error(), "unhashable key") {
+		t.Errorf("expected unhashable sequence key to be rejected, got %v", err)
 	}
 	setDoc := "---\n!!set {a: null}\n---\nBody\n"
 	m, b, err := frontmatter.Parse(setDoc)
@@ -269,17 +338,21 @@ func TestFrontmatterYAML11EdgeCasesAndUTF8Validation(t *testing.T) {
 		t.Error("ReadFileMeta must reject files without opener")
 	}
 
-	for _, profile := range []string{"0E0_", "1_0.5"} {
+	for _, val := range []string{"0E0_", "1_0.5", "017", "08", "0o17", "0x10", "0b101", "yes", "no", "on", "off", ".inf", ".nan"} {
 		meta := frontmatter.NewMeta()
 		meta.Set("id", 1)
-		meta.Set("profile", profile)
+		meta.Set("profile", val)
+		meta.Set("tags", []string{val})
 		rendered := frontmatter.Render(meta, "")
 		parsed, _, err := frontmatter.Parse(rendered)
 		if err != nil {
-			t.Fatalf("Parse(Render(%q)) failed: %v\nrendered=%q", profile, err, rendered)
+			t.Fatalf("Parse(Render(%q)) failed: %v\nrendered=%q", val, err, rendered)
 		}
-		if parsed.Values["profile"] != profile {
-			t.Errorf("profile round-trip for %q = %#v (rendered=%q)", profile, parsed.Values["profile"], rendered)
+		if parsed.Values["profile"] != val {
+			t.Errorf("profile round-trip for %q = %#v (rendered=%q)", val, parsed.Values["profile"], rendered)
+		}
+		if !reflect.DeepEqual(parsed.Values["tags"], []any{val}) {
+			t.Errorf("tags round-trip for %q = %#v (rendered=%q)", val, parsed.Values["tags"], rendered)
 		}
 	}
 }
@@ -406,6 +479,11 @@ func TestFrontmatterRawBodyPreservesCRLF(t *testing.T) {
 			name: "extra blank line preserved",
 			in:   "---\r\nid: 42\r\n---\r\n\r\n\r\nBody\r\n",
 			want: "\r\nBody\r\n",
+		},
+		{
+			name: "lone cr delimiters preserved",
+			in:   "---\rid: 42\r---\r\rBody\r",
+			want: "Body\r",
 		},
 		{
 			name: "no frontmatter returns original",
