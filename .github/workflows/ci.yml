@@ -15,12 +15,116 @@ permissions:
   contents: read
 
 jobs:
+  # T3 Code-inspired fail-open change detector: skips jobs a PR cannot affect
+  # (e.g. docs-only PRs, non-sync PRs for Lean, pure-Go PRs for 10x macOS / slow Windows).
+  # Pushes to main, release workflow_call runs, and unresolved diffs always run everything.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      go: ${{ steps.detect.outputs.go }}
+      go_os_matrix: ${{ steps.detect.outputs.go_os_matrix }}
+      lean: ${{ steps.detect.outputs.lean }}
+      contract: ${{ steps.detect.outputs.contract }}
+      release_snapshot: ${{ steps.detect.outputs.release_snapshot }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Detect affected jobs
+        id: detect
+        shell: bash
+        env:
+          FORCE_CROSS_OS: ${{ contains(github.event.pull_request.labels.*.name, 'cross-os') }}
+        run: |
+          set -euo pipefail
+          all_os='["ubuntu-latest","macos-latest","windows-latest"]'
+          run_all() {
+            {
+              echo "go=true"
+              echo "go_os_matrix=$all_os"
+              echo "lean=true"
+              echo "contract=true"
+              echo "release_snapshot=true"
+            } >> "$GITHUB_OUTPUT"
+          }
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            run_all
+            exit 0
+          fi
+          if ! files="$(git diff --name-only HEAD^1 HEAD 2>/dev/null)" || [ -z "$files" ]; then
+            run_all
+            exit 0
+          fi
+          go=false
+          go_cross_os=false
+          lean=false
+          contract=false
+          release_snapshot=false
+          while IFS= read -r f; do
+            case "$f" in
+              *.md|docs/*|skills/*|.pre-commit-config.yaml|.gitignore|LICENSE*)
+                ;;
+              .github/workflows/ci.yml|go.mod|go.sum)
+                go=true; go_cross_os=true; lean=true; contract=true; release_snapshot=true
+                ;;
+              spec/lean/*|testdata/lean/*)
+                go=true; lean=true
+                ;;
+              testdata/contract/*)
+                go=true; contract=true
+                ;;
+              install.sh|install.ps1)
+                go=true
+                ;;
+              .goreleaser.yml)
+                release_snapshot=true
+                ;;
+              *_windows.go|*_darwin.go|*_unix.go|internal/fsx/*|internal/state/*|internal/config/*|internal/selfupdate/*)
+                go=true; go_cross_os=true; contract=true; release_snapshot=true
+                case "$f" in
+                  internal/state/*) lean=true ;;
+                esac
+                ;;
+              internal/sync/*|internal/frontmatter/*|internal/plan/*|internal/render/*|internal/transclude/*)
+                go=true; lean=true; contract=true; release_snapshot=true
+                ;;
+              *.go|internal/*|cmd/*|testdata/*)
+                go=true; contract=true; release_snapshot=true
+                ;;
+              *)
+                # Unknown top-level file: fail open.
+                run_all
+                exit 0
+                ;;
+            esac
+          done <<< "$files"
+          if [ "${FORCE_CROSS_OS:-false}" = "true" ]; then
+            go_cross_os=true
+          fi
+          os_matrix='["ubuntu-latest"]'
+          if [ "$go_cross_os" = "true" ]; then
+            os_matrix="$all_os"
+          fi
+          {
+            echo "go=$go"
+            echo "go_os_matrix=$os_matrix"
+            echo "lean=$lean"
+            echo "contract=$contract"
+            echo "release_snapshot=$release_snapshot"
+          } >> "$GITHUB_OUTPUT"
+
   go:
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.go_os_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -102,6 +206,8 @@ jobs:
           key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
   lean:
+    needs: changes
+    if: needs.changes.outputs.lean == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -145,6 +251,8 @@ jobs:
         run: go test -v -race -count=1 -run TestLean ./internal/sync
 
   contract:
+    needs: changes
+    if: needs.changes.outputs.contract == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -166,6 +274,8 @@ jobs:
           testdata/contract/elab-container.sh exec "$RUNNER_TEMP/contract.test" -test.v -test.count=1 -test.timeout=10m -test.run TestLiveContract
 
   go-release-snapshot:
+    needs: changes
+    if: needs.changes.outputs.release_snapshot == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
