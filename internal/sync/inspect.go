@@ -3,7 +3,6 @@ package sync
 import (
 	"context"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/youthesame/elport/internal/render"
@@ -138,27 +137,6 @@ type stepEntry struct {
 	step     Step
 }
 
-func parseStepOrdering(raw any) (int, bool) {
-	switch x := raw.(type) {
-	case int:
-		return x, true
-	case int64:
-		return int(x), true
-	case float64:
-		return int(x), true
-	case string:
-		n, err := strconv.Atoi(strings.TrimSpace(x))
-		return n, err == nil
-	default:
-		if num, ok := raw.(interface{ Int64() (int64, error) }); ok {
-			if n, err := num.Int64(); err == nil {
-				return int(n), true
-			}
-		}
-	}
-	return 0, false
-}
-
 func stepsOf(remoteDoc map[string]any) []Step {
 	var entries []stepEntry
 	for idx, step := range mapsOf(remoteDoc["steps"]) {
@@ -166,7 +144,7 @@ func stepsOf(remoteDoc map[string]any) []Step {
 		if text == "" {
 			continue
 		}
-		ord, hasOrd := parseStepOrdering(step["ordering"])
+		ord, hasOrd := intField(step, "ordering")
 		entries = append(entries, stepEntry{hasOrder: hasOrd, order: ord, index: idx, step: Step{Finished: truthyField(step, "finished"), Body: text}})
 	}
 	sort.Slice(entries, func(i, j int) bool {

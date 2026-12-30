@@ -195,6 +195,19 @@ func PlaceAttachments(ctx context.Context, docDir string, remote *Remote, upload
 	return conflicts, nil
 }
 
+func sortedUploadNames(uploads []transclude.Upload) []string {
+	nameSet := make(map[string]bool, len(uploads))
+	for _, u := range uploads {
+		nameSet[transclude.UploadName(u)] = true
+	}
+	names := make([]string, 0, len(nameSet))
+	for n := range nameSet {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
 func Fetch(ctx context.Context, docPath string, api API, cfg *config.Data, profile string, stdout, stderr io.Writer) (string, error) {
 	doc, err := ReadDocument(docPath, cfg)
 	if err != nil {
@@ -237,15 +250,7 @@ func FetchDocument(ctx context.Context, doc *Document, api API, cfg *config.Data
 	if err != nil {
 		return "", err
 	}
-	nameSet := map[string]bool{}
-	for _, u := range attachments {
-		nameSet[transclude.UploadName(u)] = true
-	}
-	names := make([]string, 0, len(nameSet))
-	for n := range nameSet {
-		names = append(names, n)
-	}
-	sort.Strings(names)
+	names := sortedUploadNames(attachments)
 	_, _ = fmt.Fprintf(stdout, "fetched %s/%d: %d attachment(s)\n", doc.Entity, doc.ID, len(names))
 	if len(names) > 0 {
 		_, _ = fmt.Fprintf(stdout, "  %s\n", strings.Join(names, ", "))
@@ -262,21 +267,17 @@ func nameWhatIsAside(remote *Remote, remoteDoc map[string]any, uploads []transcl
 		return
 	}
 	body := strField(remoteDoc, "body")
-	nameSet := map[string]bool{}
+	var aside []transclude.Upload
 	for _, u := range uploads {
 		stored := u.LongName
 		if idx := strings.LastIndexByte(stored, '/'); idx >= 0 {
 			stored = stored[idx+1:]
 		}
 		if !strings.Contains(body, stored) {
-			nameSet[transclude.UploadName(u)] = true
+			aside = append(aside, u)
 		}
 	}
-	names := make([]string, 0, len(nameSet))
-	for n := range nameSet {
-		names = append(names, n)
-	}
-	sort.Strings(names)
+	names := sortedUploadNames(aside)
 	var parts []string
 	if len(names) > 0 {
 		parts = append(parts, fmt.Sprintf("%d attachment(s) (%s)", len(names), strings.Join(names, ", ")))
@@ -367,15 +368,7 @@ func Snapshot(ctx context.Context, api API, entity string, eid int, directory, b
 	if _, err := PlaceAttachments(ctx, directory, remote, attachments, ".remote", stderr); err != nil {
 		return nil, err
 	}
-	nameSet := map[string]bool{}
-	for _, u := range attachments {
-		nameSet[transclude.UploadName(u)] = true
-	}
-	names := make([]string, 0, len(nameSet))
-	for n := range nameSet {
-		names = append(names, n)
-	}
-	sort.Strings(names)
+	names := sortedUploadNames(attachments)
 	written := make([]string, 0, 1+len(names))
 	written = append(written, filepath.Join(directory, "report.md"))
 	for _, n := range names {
@@ -413,12 +406,8 @@ func View(ctx context.Context, api API, entity string, eid int, baseURL, outputD
 	if _, err := io.WriteString(stdout, r.Body); err != nil {
 		return err
 	}
-	nameSet := map[string]bool{}
-	for _, u := range r.Used {
-		nameSet[transclude.UploadName(u)] = true
-	}
-	if len(nameSet) > 0 && stderr != nil {
-		_, _ = fmt.Fprintf(stderr, "%d attachment(s) shown by file name; -o DIR writes them beside the body\n", len(nameSet))
+	if names := sortedUploadNames(r.Used); len(names) > 0 && stderr != nil {
+		_, _ = fmt.Fprintf(stderr, "%d attachment(s) shown by file name; -o DIR writes them beside the body\n", len(names))
 	}
 	return nil
 }
@@ -468,14 +457,10 @@ func ViewAttachment(ctx context.Context, api API, entity string, eid int, name s
 		return transclude.Fold(transclude.UploadName(u)) == transclude.Fold(name)
 	})
 	if idx < 0 {
-		names := make([]string, 0, len(attachments))
-		for _, u := range attachments {
-			names = append(names, transclude.UploadName(u))
-		}
+		names := sortedUploadNames(attachments)
 		if len(names) == 0 {
 			return fmt.Errorf("no attachment named %q on %s/%d (it has no attachments)", name, entity, remote.ID)
 		}
-		sort.Strings(names)
 		return fmt.Errorf("no attachment named %q on %s/%d; available: %s", name, entity, remote.ID, strings.Join(names, ", "))
 	}
 	return writeAttachment(ctx, remote, attachments[idx], stdout)

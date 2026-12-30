@@ -248,6 +248,26 @@ func TestFrontmatterYAML11EdgeCasesAndUTF8Validation(t *testing.T) {
 	if _, ok := frontmatter.DocumentMeta(badUTF8); ok {
 		t.Error("DocumentMeta must reject files with invalid UTF-8 bytes in body")
 	}
+	if _, ok := frontmatter.ReadFileMeta(badUTF8); ok {
+		t.Error("ReadFileMeta must reject files with invalid UTF-8 bytes in body")
+	}
+	draftPath := filepath.Join(dir, "draft.md")
+	if err := os.WriteFile(draftPath, []byte("---\r\ntitle: Draft\r\n---\r\nbody\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if m, ok := frontmatter.ReadFileMeta(draftPath); !ok || m.Values["title"] != "Draft" {
+		t.Errorf("ReadFileMeta(draft) = (%v, %v), want title=Draft", m.Values, ok)
+	}
+	if _, ok := frontmatter.DocumentMeta(draftPath); ok {
+		t.Error("DocumentMeta must reject documents without id/profile")
+	}
+	plainPath := filepath.Join(dir, "plain.txt")
+	if err := os.WriteFile(plainPath, []byte("no front matter\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := frontmatter.ReadFileMeta(plainPath); ok {
+		t.Error("ReadFileMeta must reject files without opener")
+	}
 
 	for _, profile := range []string{"0E0_", "1_0.5"} {
 		meta := frontmatter.NewMeta()

@@ -322,9 +322,13 @@ func TestClientUploadRefusesPostApprovalSymlinkSwap(t *testing.T) {
 	if err := os.WriteFile(secretPath, []byte("TOP-SECRET"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res, err := plan.Approve("[d](data.csv)\n", dir, nil, nil, nil, nil, nil)
+	local, err := plan.LocalCandidates("[d](data.csv)\n", dir, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("LocalCandidates: %v", err)
+	}
+	res, err := plan.ApproveFromLocalSources(local, dir, nil, nil, nil)
 	if err != nil || len(res.Files) != 1 {
-		t.Fatalf("Approve: %v", err)
+		t.Fatalf("ApproveFromLocalSources: %v", err)
 	}
 	if err := os.Remove(dataPath); err != nil {
 		t.Fatal(err)

@@ -359,25 +359,6 @@ func savedLinks(saved map[string]any) [][]any {
 	return out
 }
 
-func anyToInt(v any) (int, bool) {
-	switch x := v.(type) {
-	case int:
-		return x, true
-	case int64:
-		return int(x), true
-	case float64:
-		return int(x), true
-	case json.Number:
-		n, err := x.Int64()
-		return int(n), err == nil
-	case string:
-		n, err := strconv.Atoi(x)
-		return n, err == nil
-	default:
-		return 0, false
-	}
-}
-
 func savedMap(saved map[string]any, key string) map[string]any {
 	if saved == nil {
 		return map[string]any{}

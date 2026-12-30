@@ -58,10 +58,8 @@ func (p ApprovedUploadPath) Open() (*os.File, error) {
 }
 
 type Result struct {
-	Refs   []transclude.Reference
-	Listed map[string]bool
-	Files  []ApprovedUploadPath
-	ByPath map[string]ApprovedUploadPath
+	Refs  []transclude.Reference
+	Files []ApprovedUploadPath
 }
 
 type LocalResult struct {
@@ -153,23 +151,7 @@ func sameDiskFile(path string, targetStats []os.FileInfo) bool {
 	return false
 }
 
-func Approve(body, docDir string, ignore []transclude.IgnoreLayer, listedEntries []string, remoteBodies []string, remotePaths []string, warn io.Writer) (*Result, error) {
-	local, err := LocalCandidates(body, docDir, ignore, listedEntries, warn)
-	if err != nil {
-		return nil, err
-	}
-	return ApproveFromLocal(local, docDir, ignore, remoteBodies, remotePaths, warn)
-}
-
-func ApproveFromLocal(local *LocalResult, docDir string, ignore []transclude.IgnoreLayer, remoteBodies []string, remotePaths []string, warn io.Writer) (*Result, error) {
-	sources := make([]RemoteSource, len(remoteBodies))
-	for i, rb := range remoteBodies {
-		sources[i] = RemoteSource{Body: rb, ContentType: 2}
-	}
-	return ApproveFromLocalSources(local, docDir, ignore, sources, remotePaths, warn)
-}
-
-func ApproveFromLocalSources(local *LocalResult, docDir string, ignore []transclude.IgnoreLayer, remoteSources []RemoteSource, remotePaths []string, warn io.Writer) (*Result, error) {
+func ApproveFromLocalSources(local *LocalResult, docDir string, remoteSources []RemoteSource, remotePaths []string, warn io.Writer) (*Result, error) {
 	if local == nil || !local.validated {
 		return nil, errors.New("unvalidated local plan cannot mint approved upload paths")
 	}
@@ -240,7 +222,6 @@ func ApproveFromLocalSources(local *LocalResult, docDir string, ignore []transcl
 	sort.Strings(paths)
 
 	files := make([]ApprovedUploadPath, 0, len(paths))
-	byPath := make(map[string]ApprovedUploadPath, len(paths))
 	for _, p := range paths {
 		linfo, err := os.Lstat(p)
 		if err != nil {
@@ -249,21 +230,11 @@ func ApproveFromLocalSources(local *LocalResult, docDir string, ignore []transcl
 		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
 			return nil, fmt.Errorf("refusing to approve non-regular upload path: %s", filepath.Base(p))
 		}
-		ap := ApprovedUploadPath{abs: p, info: linfo}
-		files = append(files, ap)
-		byPath[p] = ap
+		files = append(files, ApprovedUploadPath{abs: p, info: linfo})
 	}
 
-	listedCopy := make(map[string]bool, len(local.listed))
-	for k, v := range local.listed {
-		if v {
-			listedCopy[k] = true
-		}
-	}
 	return &Result{
-		Refs:   refs,
-		Listed: listedCopy,
-		Files:  files,
-		ByPath: byPath,
+		Refs:  refs,
+		Files: files,
 	}, nil
 }

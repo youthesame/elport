@@ -925,9 +925,13 @@ func (h *leanHarness) check(i int, ev leanEvent, want leanStep, gotOutcome strin
 		h.tb.Fatalf("history:\n%s\nstep %d %+v diverged\noutcome go=%s lean=%s\neffects go=%v lean=%v\ngo   %s\nlean %s", strings.Join(h.history, "\n"), i, ev.encodeString(), gotOutcome, want.Outcome, gotEffects, wantEffects, gj, wj)
 	}
 	if !got.Doc.Listed && got.Saved.RememberedSecret {
-		res, err := plan.Approve(h.concreteLocal("link_secret"), h.dir, nil, nil, nil, []string{"secret.csv"}, nil)
+		local, err := plan.LocalCandidates(h.concreteLocal("link_secret"), h.dir, nil, nil, nil)
 		if err != nil {
-			h.tb.Fatalf("plan.Approve: %v", err)
+			h.tb.Fatalf("plan.LocalCandidates: %v", err)
+		}
+		res, err := plan.ApproveFromLocalSources(local, h.dir, nil, []string{"secret.csv"}, nil)
+		if err != nil {
+			h.tb.Fatalf("plan.ApproveFromLocalSources: %v", err)
 		}
 		for _, ap := range res.Files {
 			if filepath.Base(ap.Path()) == "secret.csv" {

@@ -45,6 +45,59 @@ func planLocalForCT(body, docDir string, ignore []transclude.IgnoreLayer, attach
 	return plan.LocalCandidates(body, docDir, ignore, attachments, stderr)
 }
 
+type uploadPlan struct {
+	approved         *plan.Result
+	remoteSources    []plan.RemoteSource
+	extraRemotePaths []string
+	reused           map[string]transclude.Upload
+	newUploads       []plan.ApprovedUploadPath
+}
+
+func approveLocalUploads(
+	localPlan *plan.LocalResult,
+	docDir string,
+	hasRemote bool,
+	remoteDoc map[string]any,
+	saved map[string]any,
+	remoteBody RemoteBody,
+	curCT int,
+	baseURL string,
+	warn io.Writer,
+) (*uploadPlan, error) {
+	remoteSources := remoteSourcesForPlan(remoteDoc, saved, remoteBody)
+	var extraRemotePaths []string
+	if hasRemote {
+		extraRemotePaths = extractRemotePathsForBody(string(remoteBody), curCT, baseURL)
+	}
+	allRemotePaths := mergeUniqueStrings(savedStringList(saved, "remote_paths"), extraRemotePaths)
+	approved, err := plan.ApproveFromLocalSources(localPlan, docDir, remoteSources, allRemotePaths, warn)
+	if err != nil {
+		return nil, err
+	}
+	return &uploadPlan{
+		approved:         approved,
+		remoteSources:    remoteSources,
+		extraRemotePaths: extraRemotePaths,
+		reused:           map[string]transclude.Upload{},
+	}, nil
+}
+
+func (u *uploadPlan) matchUploads(uploads []transclude.Upload) {
+	u.reused = map[string]transclude.Upload{}
+	u.newUploads = nil
+	if u.approved == nil || len(u.approved.Files) == 0 {
+		return
+	}
+	index := IndexUploads(uploads)
+	for _, ap := range u.approved.Files {
+		if matched, ok := index.Match(ap.Path()); ok {
+			u.reused[ap.Path()] = matched
+		} else {
+			u.newUploads = append(u.newUploads, ap)
+		}
+	}
+}
+
 func statusMetaDiffs(doc *Document, saved, remoteDoc map[string]any, online, hasBase bool) []string {
 	if !online && !hasBase {
 		return nil
@@ -158,23 +211,19 @@ func StatusDocument(ctx context.Context, doc *Document, api API, cfg *config.Dat
 	}
 
 	remoteBody := RemoteBody(strField(remoteDoc, "body"))
-	extraPaths := extractRemotePathsForBody(string(remoteBody), curCT, baseURL)
-	allRemotePaths := mergeUniqueStrings(savedStringList(saved, "remote_paths"), extraPaths)
-	approved, err := plan.ApproveFromLocalSources(localPlan, filepath.Dir(docPath), ignore, remoteSourcesForPlan(remoteDoc, saved, remoteBody), allRemotePaths, stderr)
+	up, err := approveLocalUploads(localPlan, filepath.Dir(docPath), true, remoteDoc, saved, remoteBody, curCT, baseURL, stderr)
 	if err != nil {
 		return "", err
 	}
+	up.matchUploads(uploads)
 
 	var reusedNames, newNames []string
-	if len(approved.Files) > 0 {
-		index := IndexUploads(uploads)
-		for _, ap := range approved.Files {
-			name := filepath.Base(ap.Path())
-			if _, matched := index.Match(ap.Path()); matched {
-				reusedNames = append(reusedNames, name)
-			} else {
-				newNames = append(newNames, name)
-			}
+	for _, ap := range up.approved.Files {
+		name := filepath.Base(ap.Path())
+		if _, matched := up.reused[ap.Path()]; matched {
+			reusedNames = append(reusedNames, name)
+		} else {
+			newNames = append(newNames, name)
 		}
 	}
 	if len(newNames) == 0 {
