@@ -84,13 +84,13 @@ jobs:
 
       - name: go test (race)
         if: runner.os != 'Windows'
-        run: go test -race ./...
+        run: go test -race ${{ github.ref_type == 'tag' && '-count=1' || '' }} ./...
 
       - name: go test (Windows)
         if: runner.os == 'Windows'
         env:
           CGO_ENABLED: "0"
-        run: go test ./...
+        run: go test ${{ github.ref_type == 'tag' && '-count=1' || '' }} ./...
 
       - name: Save Go build and module cache (main)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
