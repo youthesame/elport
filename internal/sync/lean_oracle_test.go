@@ -1167,12 +1167,52 @@ func flagIsDefault(name string) bool {
 	return f == nil || f.Value.String() == f.DefValue
 }
 
+func rapidSeedUnset() bool {
+	f := flag.Lookup("rapid.seed")
+	return f == nil || f.Value.String() == "0"
+}
+
+func forwardedRapidFlags() []string {
+	var extra []string
+	flag.Visit(func(f *flag.Flag) {
+		if !strings.HasPrefix(f.Name, "rapid.") || f.Name == "rapid.checks" || f.Name == "rapid.seed" {
+			return
+		}
+		extra = append(extra, fmt.Sprintf("-%s=%s", f.Name, f.Value.String()))
+	})
+	return extra
+}
+
 func runLeanDifferentialParallel(t *testing.T, workers, total int) (int, map[string]int) {
 	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		exe = os.Args[0]
+	}
 	dir := t.TempDir()
 	baseSeed := uint64(time.Now().UnixNano())
 	if baseSeed == 0 {
 		baseSeed = 1
+	}
+	extraFlags := forwardedRapidFlags()
+	ctx := t.Context()
+	var workerTimeout string
+	if deadline, ok := t.Deadline(); ok {
+		rem := time.Until(deadline)
+		if rem > 15*time.Second {
+			rem -= 10 * time.Second
+		} else if rem > 2*time.Second {
+			rem -= time.Second
+		}
+		if rem > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, rem)
+			defer cancel()
+			workerTimeout = rem.Round(time.Second).String()
+			if workerTimeout == "0s" {
+				workerTimeout = "1s"
+			}
+		}
 	}
 	type outcome struct {
 		out []byte
@@ -1194,11 +1234,16 @@ func runLeanDifferentialParallel(t *testing.T, workers, total int) (int, map[str
 		wg.Add(1)
 		go func(idx, checks int, seed uint64, hitsFile string) {
 			defer wg.Done()
-			cmd := exec.Command(os.Args[0],
+			args := []string{
 				"-test.run=^TestLeanOracleDifferentialWithGoSync$",
 				fmt.Sprintf("-rapid.checks=%d", checks),
 				fmt.Sprintf("-rapid.seed=%d", seed),
-			)
+			}
+			if workerTimeout != "" {
+				args = append(args, "-test.timeout="+workerTimeout)
+			}
+			args = append(args, extraFlags...)
+			cmd := exec.CommandContext(ctx, exe, args...)
 			cmd.Env = append(os.Environ(),
 				"ELPORT_LEAN_DIFF_WORKER=1",
 				"ELPORT_LEAN_HITS_FILE="+hitsFile,
@@ -1243,7 +1288,7 @@ func TestLeanOracleDifferentialWithGoSync(t *testing.T) {
 	const defaultChecks = 1000
 	workers := min(runtime.GOMAXPROCS(0), 4)
 	if os.Getenv("ELPORT_LEAN_DIFF_WORKER") == "" && !testing.Short() && workers > 1 &&
-		flagIsDefault("rapid.checks") && flagIsDefault("rapid.seed") && flagIsDefault("rapid.failfile") {
+		flagIsDefault("rapid.checks") && rapidSeedUnset() && flagIsDefault("rapid.failfile") {
 		runs, hits := runLeanDifferentialParallel(t, workers, defaultChecks)
 		logAndCheckLeanOutcomes(t, runs, hits)
 		return
