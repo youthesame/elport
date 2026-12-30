@@ -26,9 +26,30 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
+          cache: false
+
+      - name: Resolve Go cache paths
+        id: go-env
+        shell: bash
+        run: |
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go build and module cache
+        id: go-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go-env.outputs.gocache }}
+            ${{ steps.go-env.outputs.gomodcache }}
+          key: go-ci-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-ci-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+            go-ci-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-
 
       - name: gofmt check
         if: runner.os == 'Linux'
@@ -53,8 +74,13 @@ jobs:
             }
           '
 
-      - name: go vet
-        run: go vet ./...
+      - name: go vet (linux, darwin, windows)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          go vet ./...
+          CGO_ENABLED=0 GOOS=darwin go vet ./...
+          CGO_ENABLED=0 GOOS=windows go vet ./...
 
       - name: go test (race)
         if: runner.os != 'Windows'
@@ -66,10 +92,14 @@ jobs:
           CGO_ENABLED: "0"
         run: go test ./...
 
-      - name: go build (CGO_ENABLED=0)
-        env:
-          CGO_ENABLED: "0"
-        run: go build ./cmd/elport
+      - name: Save Go build and module cache (main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go-env.outputs.gocache }}
+            ${{ steps.go-env.outputs.gomodcache }}
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
   lean:
     runs-on: ubuntu-latest
@@ -136,26 +166,38 @@ jobs:
           go-version: stable
           cache: false
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore GoReleaser Go cache
+        id: goreleaser-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-          key: goreleaser-go-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum') }}
+          key: goreleaser-go-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            goreleaser-go-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum') }}-
+            goreleaser-go-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-
 
-      - name: GoReleaser check
+      - name: Install GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
           version: v2.20.2
-          args: check
+          install-only: true
 
-      - name: GoReleaser snapshot build (no publish)
-        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+      - name: GoReleaser check and snapshot build (no publish)
+        run: |
+          goreleaser check
+          goreleaser release --snapshot --clean
+
+      - name: Save GoReleaser Go cache (main)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.goreleaser-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          distribution: goreleaser
-          version: v2.20.2
-          args: release --snapshot --clean
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ steps.goreleaser-cache.outputs.cache-primary-key }}
 
       - name: Verify snapshot archives, checksums, Cask, and binary --version
         run: |
