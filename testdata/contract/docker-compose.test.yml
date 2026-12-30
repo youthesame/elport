@@ -4,15 +4,22 @@ name: elport-contract
 services:
   db:
     image: ${MYSQL_IMAGE}
+    command:
+      - --skip-log-bin
+      - --innodb-flush-log-at-trx-commit=0
+      - --innodb-doublewrite=0
+      - --performance-schema=OFF
     environment:
       MYSQL_ROOT_PASSWORD: contract-root
       MYSQL_DATABASE: elabftw
       MYSQL_USER: elabftw
       MYSQL_PASSWORD: contract-db
+    tmpfs:
+      - /var/lib/mysql
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h127.0.0.1", "-uelabftw", "-pcontract-db", "--silent"]
-      interval: 2s
-      retries: 90
+      interval: 1s
+      retries: 180
   web:
     image: ${ELAB_IMAGE}
     user: "1000:1000"
@@ -39,5 +46,5 @@ services:
       - /var/lib/elabftw/uploads:mode=755,uid=1000,gid=1000,noexec,nosuid,nodev
     healthcheck:
       test: ["CMD", "sh", "/etc/nginx/healthcheck.sh"]
-      interval: 2s
-      retries: 90
+      interval: 1s
+      retries: 180

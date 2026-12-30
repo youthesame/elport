@@ -1,9 +1,10 @@
 #!/bin/sh
 # Ephemeral HTTPS eLabFTW 6.0.9 + MySQL 8.4 for the elport live contract suite.
 # Apple `container` on macOS, else `docker compose` with docker-compose.test.yml. Published on 127.0.0.1 only.
-#   elab-container.sh up | down | run <cmd...>
+#   elab-container.sh up | down | exec <cmd...> | run <cmd...>
 #   run = up, then <cmd> with ELPORT_CONTRACT_URL / ELPORT_CONTRACT_OWNER_KEY / ELPORT_CONTRACT_PEER_KEY /
 #   SSL_CERT_FILE exported, and always down on exit.
+#   exec = run <cmd> with the same environment against an already-started container (no teardown).
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=/dev/null
@@ -118,6 +119,14 @@ up() {
 case "${1:-}" in
 up) up ;;
 down) down ;;
+exec)
+  shift
+  [ "$#" -gt 0 ] || {
+    echo "usage: $0 exec <cmd...>" >&2
+    exit 2
+  }
+  exec "$@"
+  ;;
 run)
   shift
   [ "$#" -gt 0 ] || {
@@ -131,7 +140,7 @@ run)
   "$@"
   ;;
 *)
-  echo "usage: $0 up|down|run <cmd...>" >&2
+  echo "usage: $0 up|down|exec|run <cmd...>" >&2
   exit 2
   ;;
 esac
