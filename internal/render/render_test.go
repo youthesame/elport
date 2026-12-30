@@ -366,6 +366,51 @@ func TestHTMLToMarkdownThreeTiersAndSecurity(t *testing.T) {
 	}
 }
 
+func applyOutgoing(s string, toOutgoing func(string) string) string {
+	if toOutgoing == nil {
+		return s
+	}
+	return toOutgoing(s)
+}
+
+func htmlToMarkdownPreserving(
+	localBase string,
+	remoteBaseHTML string,
+	remoteHTML string,
+	baseURL string,
+	toOutgoing func(string) string,
+	localizeBlock func(string) (string, error),
+) (render.PreserveResult, error) {
+	out := applyOutgoing(localBase, toOutgoing)
+	fullOutgoing := ""
+	fullLocalized := ""
+	if strings.TrimSpace(remoteHTML) != "" {
+		var err error
+		fullOutgoing, err = render.HTMLToMarkdown(remoteHTML, baseURL)
+		if err != nil {
+			return render.PreserveResult{}, err
+		}
+		fullLocalized = fullOutgoing
+		if localizeBlock != nil && fullOutgoing != "" {
+			fullLocalized, err = localizeBlock(fullOutgoing)
+			if err != nil {
+				return render.PreserveResult{}, err
+			}
+		}
+	}
+	return render.HTMLToMarkdownPreservingBases(render.PreserveInput{
+		LocalBase:       localBase,
+		OutgoingBase:    out,
+		CurrentOutgoing: out,
+		RemoteBaseHTML:  remoteBaseHTML,
+		RemoteHTML:      remoteHTML,
+		BaseURL:         baseURL,
+		LocalizeBlock:   localizeBlock,
+		FullLocalized:   fullLocalized,
+		FullOutgoing:    fullOutgoing,
+	})
+}
+
 func TestHTMLToMarkdownPreservingChangedBlocksAndLossyConflicts(t *testing.T) {
 	base := "https://elab.example"
 	localBase := strings.Join([]string{
@@ -385,9 +430,9 @@ func TestHTMLToMarkdownPreservingChangedBlocksAndLossyConflicts(t *testing.T) {
 	}
 	remoteEditedOther := strings.Replace(remoteBaseHTML, "<p>Result: 42.</p>", "<p>Result: 43.</p>", 1)
 
-	res, err := render.HTMLToMarkdownPreserving(localBase, remoteBaseHTML, remoteEditedOther, base, toOut, nil)
+	res, err := htmlToMarkdownPreserving(localBase, remoteBaseHTML, remoteEditedOther, base, toOut, nil)
 	if err != nil {
-		t.Fatalf("HTMLToMarkdownPreserving: %v", err)
+		t.Fatalf("htmlToMarkdownPreserving: %v", err)
 	}
 	if res.LossyConflict {
 		t.Fatalf("editing an unrelated block must not flag LossyConflict")
@@ -397,9 +442,9 @@ func TestHTMLToMarkdownPreservingChangedBlocksAndLossyConflicts(t *testing.T) {
 	}
 
 	remoteEditedCommented := strings.Replace(remoteBaseHTML, "for details.", "for updated details.", 1)
-	resComment, err := render.HTMLToMarkdownPreserving(localBase, remoteBaseHTML, remoteEditedCommented, base, toOut, nil)
+	resComment, err := htmlToMarkdownPreserving(localBase, remoteBaseHTML, remoteEditedCommented, base, toOut, nil)
 	if err != nil {
-		t.Fatalf("HTMLToMarkdownPreserving (commented block): %v", err)
+		t.Fatalf("htmlToMarkdownPreserving (commented block): %v", err)
 	}
 	if !resComment.LossyConflict {
 		t.Fatalf("modifying a block carrying a local HTML comment must flag LossyConflict")
@@ -408,18 +453,18 @@ func TestHTMLToMarkdownPreservingChangedBlocksAndLossyConflicts(t *testing.T) {
 	lossyLocal := "<p id=\"intro\">Hello</p>\n\nTail\n"
 	strippedBase := "<p>Hello</p>\n<p>Tail</p>\n"
 	editedTail := "<p>Hello</p>\n<p>Tail 2</p>\n"
-	resUnchangedLossy, err := render.HTMLToMarkdownPreserving(lossyLocal, strippedBase, editedTail, base, nil, nil)
+	resUnchangedLossy, err := htmlToMarkdownPreserving(lossyLocal, strippedBase, editedTail, base, nil, nil)
 	if err != nil {
-		t.Fatalf("HTMLToMarkdownPreserving (unchanged lossy block): %v", err)
+		t.Fatalf("htmlToMarkdownPreserving (unchanged lossy block): %v", err)
 	}
 	if resUnchangedLossy.LossyConflict || !strings.Contains(resUnchangedLossy.Body, `<p id="intro">Hello</p>`) {
 		t.Fatalf("unchanged lossy block should be kept verbatim without conflict: %+v", resUnchangedLossy)
 	}
 
 	editedLossy := "<p>Hello Web</p>\n<p>Tail</p>\n"
-	resEditedLossy, err := render.HTMLToMarkdownPreserving(lossyLocal, strippedBase, editedLossy, base, nil, nil)
+	resEditedLossy, err := htmlToMarkdownPreserving(lossyLocal, strippedBase, editedLossy, base, nil, nil)
 	if err != nil {
-		t.Fatalf("HTMLToMarkdownPreserving (edited lossy block): %v", err)
+		t.Fatalf("htmlToMarkdownPreserving (edited lossy block): %v", err)
 	}
 	if !resEditedLossy.LossyConflict {
 		t.Fatalf("modifying a block with server-stripped local attributes must flag LossyConflict")
@@ -472,9 +517,9 @@ func TestHTMLToMarkdownPreservingGaplessChunksAndWholeDocVerify(t *testing.T) {
 				t.Fatalf("MarkdownToHTML: %v", err)
 			}
 			remoteEdited := strings.Replace(remoteBaseHTML, "<p>Tail para.</p>", "<p>Tail edited.</p>", 1)
-			res, err := render.HTMLToMarkdownPreserving(tc.localBase, remoteBaseHTML, remoteEdited, base, nil, nil)
+			res, err := htmlToMarkdownPreserving(tc.localBase, remoteBaseHTML, remoteEdited, base, nil, nil)
 			if err != nil {
-				t.Fatalf("HTMLToMarkdownPreserving: %v", err)
+				t.Fatalf("htmlToMarkdownPreserving: %v", err)
 			}
 			if res.LossyConflict {
 				t.Fatalf("unexpected LossyConflict for %s:\n%s", tc.name, res.Body)
@@ -501,9 +546,9 @@ func TestHTMLToMarkdownPreservingGaplessChunksAndWholeDocVerify(t *testing.T) {
 			t.Fatal(err)
 		}
 		remoteEdited := "<ul><li>a</li></ul>\n<ul><li>b</li></ul>\n<p>Tail.</p>\n"
-		res, err := render.HTMLToMarkdownPreserving(localBase, remoteBaseHTML, remoteEdited, base, nil, nil)
+		res, err := htmlToMarkdownPreserving(localBase, remoteBaseHTML, remoteEdited, base, nil, nil)
 		if err != nil {
-			t.Fatalf("HTMLToMarkdownPreserving: %v", err)
+			t.Fatalf("htmlToMarkdownPreserving: %v", err)
 		}
 		if res.LossyConflict {
 			t.Fatalf("expected clean preservation with raw HTML second list, got LossyConflict")
@@ -521,9 +566,9 @@ func TestHTMLToMarkdownPreservingGaplessChunksAndWholeDocVerify(t *testing.T) {
 		localBase := "First.\n\nSecond.\n<!-- unclosed"
 		remoteBaseHTML := "<p>First.</p>\n<p>Second.</p>\n"
 		remoteEdited := "<p>First.</p>\n<p>Second.</p>\n<p>Third.</p>\n"
-		res, err := render.HTMLToMarkdownPreserving(localBase, remoteBaseHTML, remoteEdited, base, nil, nil)
+		res, err := htmlToMarkdownPreserving(localBase, remoteBaseHTML, remoteEdited, base, nil, nil)
 		if err != nil {
-			t.Fatalf("HTMLToMarkdownPreserving: %v", err)
+			t.Fatalf("htmlToMarkdownPreserving: %v", err)
 		}
 		if !res.LossyConflict {
 			t.Fatalf("expected LossyConflict when unclosed comment would swallow following block, got:\n%s", res.Body)
@@ -537,9 +582,9 @@ func TestHTMLToMarkdownPreservingGaplessChunksAndWholeDocVerify(t *testing.T) {
 			t.Fatal(err)
 		}
 		remoteEdited := strings.Replace(remoteBaseHTML, "<p>Second.</p>", "<p>Second edited.</p>", 1)
-		res, err := render.HTMLToMarkdownPreserving(localBase, remoteBaseHTML, remoteEdited, base, nil, nil)
+		res, err := htmlToMarkdownPreserving(localBase, remoteBaseHTML, remoteEdited, base, nil, nil)
 		if err != nil {
-			t.Fatalf("HTMLToMarkdownPreserving: %v", err)
+			t.Fatalf("htmlToMarkdownPreserving: %v", err)
 		}
 		if !res.LossyConflict {
 			t.Fatalf("expected LossyConflict when edited block drops reference link definition used by untouched block, got:\n%s", res.Body)
@@ -639,5 +684,83 @@ func TestSubpathURLsEscapedFragmentsMathWhitespaceAndLocalLoss(t *testing.T) {
 		subBase,
 	) {
 		t.Error("expected HasLocalLoss=false when img alt was merely the filename")
+	}
+}
+
+func TestEquivHTMLPlainMathEdgeCases(t *testing.T) {
+	base := "https://elab.example"
+	cases := []struct {
+		name string
+		a    string
+		b    string
+		want bool
+	}{
+		{
+			name: "escaped_dollar_collapses_outer_spaces",
+			a:    `<p>cost \$5   and   \$10</p>`,
+			b:    `<p>cost \$5 and \$10</p>`,
+			want: true,
+		},
+		{
+			name: "inline_paren_math_preserves_spaces",
+			a:    `<p>before  \(a  +  b\)  after</p>`,
+			b:    `<p>before \(a + b\) after</p>`,
+			want: false,
+		},
+		{
+			name: "inline_paren_math_collapses_outer_spaces",
+			a:    `<p>before   \(a  +  b\)   after</p>`,
+			b:    `<p>before \(a  +  b\) after</p>`,
+			want: true,
+		},
+		{
+			name: "display_bracket_math_crosses_blank_line",
+			a:    "<p>\\[a\n\nb\\]</p>",
+			b:    "<p>\\[a b\\]</p>",
+			want: false,
+		},
+		{
+			name: "display_dollar_math_crosses_blank_line",
+			a:    "<p>$$a\n\nb$$</p>",
+			b:    "<p>$$a b$$</p>",
+			want: false,
+		},
+		{
+			name: "inline_dollar_math_stops_at_blank_line",
+			a:    "<p>$a\n\nb  c$</p>",
+			b:    "<p>$a b c$</p>",
+			want: true,
+		},
+		{
+			name: "inline_paren_math_stops_at_blank_line",
+			a:    "<p>\\(a\n\nb  c\\)</p>",
+			b:    "<p>\\(a b c\\)</p>",
+			want: true,
+		},
+		{
+			name: "nested_braces_in_dollar_math_preserve_spaces",
+			a:    `<p>${a$  b}$</p>`,
+			b:    `<p>${a$ b}$</p>`,
+			want: false,
+		},
+		{
+			name: "many_unclosed_dollars_collapse_spaces",
+			a:    "<p>" + strings.Repeat("${a  ", 2000) + "end</p>",
+			b:    "<p>" + strings.Repeat("${a ", 2000) + "end</p>",
+			want: true,
+		},
+		{
+			name: "many_unclosed_dollars_across_blank_lines_collapse_spaces",
+			a:    "<p>" + strings.Repeat("$a  \n\n", 2000) + "end</p>",
+			b:    "<p>" + strings.Repeat("$a ", 2000) + "end</p>",
+			want: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := render.EquivHTML(tc.a, tc.b, base); got != tc.want {
+				t.Errorf("EquivHTML(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
 	}
 }

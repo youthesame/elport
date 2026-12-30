@@ -660,70 +660,79 @@ func matchMarkdownTitle(s string, pos int) (int, bool) {
 	return afterTitle + 1, true
 }
 
-func scanMarkdownDestinations(text, maskedText string) []Reference {
-	var refs []Reference
-	labelStops := newLabelStops(maskedText)
+func matchMarkdownDestAt(s string, start int) (int, int, bool, bool) {
+	depth := 0
+	pos := start
+	for pos < len(s) {
+		ch := s[pos]
+		if ch == '\\' && pos+1 < len(s) {
+			pos += 2
+			continue
+		}
+		if ch == '(' {
+			depth++
+			pos++
+			continue
+		}
+		if ch == ')' {
+			if depth == 0 {
+				return pos, pos + 1, false, true
+			}
+			depth--
+			pos++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[pos:])
+		if ch == '<' || ch == '>' || ch == '\n' || (pyIsSpace(r) && depth == 0) {
+			if titleEnd, ok := matchMarkdownTitle(s, pos); ok {
+				return pos, titleEnd, true, true
+			}
+			return 0, 0, false, false
+		}
+		pos += size
+	}
+	return 0, 0, false, false
+}
+
+func walkMarkdownDestinations(s string, consumeNoTitle bool, visit func(start, destEnd, fullEnd int, hasTitle bool)) {
+	labelStops := newLabelStops(s)
 	consumedUntil := 0
-	for i := 0; i < len(maskedText); i++ {
+	for i := 0; i < len(s); i++ {
 		if i < consumedUntil {
 			continue
 		}
-		if maskedText[i] != '!' && maskedText[i] != '[' {
+		if s[i] != '!' && s[i] != '[' {
 			continue
 		}
-		start, ok := matchMarkdownOpenerAt(maskedText, i, labelStops)
+		start, ok := matchMarkdownOpenerAt(s, i, labelStops)
 		if !ok {
 			continue
 		}
 		i = start - 1
-		if start == len(maskedText) || maskedText[start] == '<' {
+		if start == len(s) || s[start] == '<' {
 			continue
 		}
-		depth := 0
-		pos := start
-		for pos < len(maskedText) {
-			ch := maskedText[pos]
-			if ch == '\\' && pos+1 < len(maskedText) {
-				pos += 2
-				continue
-			}
-			if ch == '(' {
-				depth++
-				pos++
-				continue
-			}
-			if ch == ')' {
-				if depth == 0 {
-					raw := text[start:pos]
-					refs = append(refs, Reference{
-						Path:  unescapeMarkdownDestination(raw),
-						Start: start,
-						End:   pos,
-						Kind:  "markdown",
-					})
-					break
-				}
-				depth--
-				pos++
-				continue
-			}
-			r, size := utf8.DecodeRuneInString(maskedText[pos:])
-			if ch == '<' || ch == '>' || ch == '\n' || (pyIsSpace(r) && depth == 0) {
-				if titleEnd, ok := matchMarkdownTitle(maskedText, pos); ok {
-					raw := text[start:pos]
-					refs = append(refs, Reference{
-						Path:  unescapeMarkdownDestination(raw),
-						Start: start,
-						End:   pos,
-						Kind:  "markdown",
-					})
-					consumedUntil = titleEnd
-				}
-				break
-			}
-			pos += size
+		destEnd, fullEnd, hasTitle, ok := matchMarkdownDestAt(s, start)
+		if !ok {
+			continue
+		}
+		visit(start, destEnd, fullEnd, hasTitle)
+		if hasTitle || consumeNoTitle {
+			consumedUntil = fullEnd
 		}
 	}
+}
+
+func scanMarkdownDestinations(text, maskedText string) []Reference {
+	var refs []Reference
+	walkMarkdownDestinations(maskedText, false, func(start, destEnd, _ int, _ bool) {
+		refs = append(refs, Reference{
+			Path:  unescapeMarkdownDestination(text[start:destEnd]),
+			Start: start,
+			End:   destEnd,
+			Kind:  "markdown",
+		})
+	})
 	return refs
 }
 
@@ -922,14 +931,6 @@ func isAutolink(tag string) bool {
 		}
 	}
 	return true
-}
-
-func isEscaped(s string, pos int) bool {
-	bs := 0
-	for i := pos - 1; i >= 0 && s[i] == '\\'; i-- {
-		bs++
-	}
-	return bs%2 == 1
 }
 
 func matchRefDefLine(s string, lineStart int) (string, int, bool) {
@@ -1165,64 +1166,20 @@ func maskForRawHTML(text string) string {
 	}
 
 	s = string(buf)
-	labelStops := newLabelStops(s)
-	consumedUntil := 0
-	for i := 0; i < len(s); i++ {
-		if i < consumedUntil {
-			continue
+	walkMarkdownDestinations(s, true, func(start, destEnd, fullEnd int, hasTitle bool) {
+		if hasTitle {
+			blankSpan(buf, start, fullEnd)
+		} else {
+			blankSpan(buf, start, destEnd)
 		}
-		if s[i] != '!' && s[i] != '[' {
-			continue
-		}
-		start, ok := matchMarkdownOpenerAt(s, i, labelStops)
-		if !ok {
-			continue
-		}
-		i = start - 1
-		if start == len(s) || s[start] == '<' {
-			continue
-		}
-		depth := 0
-		cursor := start
-		for cursor < len(s) {
-			ch := s[cursor]
-			if ch == '\\' && cursor+1 < len(s) {
-				cursor += 2
-				continue
-			}
-			if ch == '(' {
-				depth++
-				cursor++
-				continue
-			}
-			if ch == ')' {
-				if depth == 0 {
-					blankSpan(buf, start, cursor)
-					consumedUntil = cursor + 1
-					break
-				}
-				depth--
-				cursor++
-				continue
-			}
-			r, size := utf8.DecodeRuneInString(s[cursor:])
-			if ch == '<' || ch == '>' || ch == '\n' || (pyIsSpace(r) && depth == 0) {
-				if titleEnd, ok := matchMarkdownTitle(s, cursor); ok {
-					blankSpan(buf, start, titleEnd)
-					consumedUntil = titleEnd
-				}
-				break
-			}
-			cursor += size
-		}
-	}
+	})
 	return string(buf)
 }
 
 func HasRawHTML(text string) bool {
 	m := maskForRawHTML(text)
 	for _, tag := range findAllHTMLTags(m) {
-		if !isAutolink(m[tag.start:tag.end]) && !isEscaped(m, tag.start) {
+		if !isAutolink(m[tag.start:tag.end]) && !isBackslashEscaped(m, tag.start) {
 			return true
 		}
 	}

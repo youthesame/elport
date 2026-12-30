@@ -9,6 +9,8 @@ import (
 
 	xnethtml "golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
+
+	"github.com/youthesame/elport/internal/transclude"
 )
 
 type inlineMode int
@@ -222,7 +224,7 @@ func escapeMDTextChunk(s string, inTable bool) string {
 
 func escapeMDTextPreservingMath(s string, trimLeft, trimRight, inTable bool) string {
 	norm := strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
-	spans := scanPlainMath(norm)
+	spans := transclude.ScanPlainMath(norm)
 	if len(spans) == 0 {
 		c := collapseSpaces(norm)
 		if trimLeft {
@@ -236,17 +238,17 @@ func escapeMDTextPreservingMath(s string, trimLeft, trimRight, inTable bool) str
 	var b strings.Builder
 	pos := 0
 	for i, sp := range spans {
-		seg := collapseSpaces(norm[pos:sp.start])
+		seg := collapseSpaces(norm[pos:sp.Start])
 		if i == 0 && trimLeft {
 			seg = strings.TrimLeft(seg, " ")
 		}
 		b.WriteString(escapeMDTextChunk(seg, inTable))
-		mathText := norm[sp.start:sp.end]
+		mathText := norm[sp.Start:sp.End]
 		if inTable {
 			mathText = strings.ReplaceAll(mathText, "|", `\|`)
 		}
 		b.WriteString(mathText)
-		pos = sp.end
+		pos = sp.End
 	}
 	tail := collapseSpaces(norm[pos:])
 	if trimRight {
@@ -279,7 +281,7 @@ func formatInlineCode(s string) string {
 
 func renderInlineRawHTMLText(s string, inTable bool) string {
 	norm := strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
-	spans := scanPlainMath(norm)
+	spans := transclude.ScanPlainMath(norm)
 	encodeSeg := func(seg string) string {
 		var b strings.Builder
 		b.Grow(len(seg))
@@ -326,9 +328,9 @@ func renderInlineRawHTMLText(s string, inTable bool) string {
 	var b strings.Builder
 	pos := 0
 	for _, sp := range spans {
-		b.WriteString(encodeSeg(collapseSpaces(norm[pos:sp.start])))
-		b.WriteString(escapeMathHTML(norm[sp.start:sp.end]))
-		pos = sp.end
+		b.WriteString(encodeSeg(collapseSpaces(norm[pos:sp.Start])))
+		b.WriteString(escapeMathHTML(norm[sp.Start:sp.End]))
+		pos = sp.End
 	}
 	b.WriteString(encodeSeg(collapseSpaces(norm[pos:])))
 	return b.String()
@@ -1110,7 +1112,7 @@ func verifyBlockMD(cand, blockHTML, baseURL string) bool {
 	return EquivHTML(rendered, blockHTML, baseURL)
 }
 
-func convertTopBlock(blk topBlock, baseURL string) (string, bool) {
+func convertTopBlock(blk topBlock, baseURL string) string {
 	var target *xnethtml.Node
 	if len(blk.nodes) == 1 && blk.nodes[0].Type == xnethtml.ElementNode && blockTags[strings.ToLower(blk.nodes[0].Data)] {
 		target = blk.nodes[0]
@@ -1124,19 +1126,19 @@ func convertTopBlock(blk topBlock, baseURL string) (string, bool) {
 	if target != nil {
 		for _, mode := range []inlineMode{inlinePureMD, inlineHybridMD, inlineAllHTML} {
 			if cand, ok := blockNodeToMD(target, mode); ok && verifyBlockMD(cand, blk.html, baseURL) {
-				return cand, true
+				return cand
 			}
 		}
 	}
 	raw := renderSafeRawHTMLNodes(blk.nodes)
 	if verifyBlockMD(raw, blk.html, baseURL) {
-		return raw, true
+		return raw
 	}
 	rawEsc := renderSafeRawHTMLNodesEscapeMath(blk.nodes)
 	if verifyBlockMD(rawEsc, blk.html, baseURL) {
-		return rawEsc, true
+		return rawEsc
 	}
-	return raw, false
+	return raw
 }
 
 func cloneSubtree(n *xnethtml.Node) *xnethtml.Node {
@@ -1166,49 +1168,40 @@ func HTMLToMarkdown(htmlSrc, baseURL string) (string, error) {
 	}
 	mdBlocks := make([]string, len(blocks))
 	for i, blk := range blocks {
-		cand, _ := convertTopBlock(blk, baseURL)
-		mdBlocks[i] = cand
+		mdBlocks[i] = convertTopBlock(blk, baseURL)
 	}
-	assemble := func(parts []string) string {
-		return strings.Join(parts, "\n\n") + "\n"
+	tryCandidate := func(parts []string) (string, bool) {
+		full := strings.Join(parts, "\n\n") + "\n"
+		if verifyBlockMD(full, htmlSrc, baseURL) {
+			return full, true
+		}
+		return "", false
 	}
-	full := assemble(mdBlocks)
-	rendered, err := MarkdownToHTML(full)
-	if err == nil && EquivHTML(rendered, htmlSrc, baseURL) {
+	if full, ok := tryCandidate(mdBlocks); ok {
 		return full, nil
 	}
 
-	adjusted := make([]string, len(mdBlocks))
-	copy(adjusted, mdBlocks)
+	changed := false
 	for i := 1; i < len(blocks); i++ {
-		if len(blocks[i].nodes) == 1 && len(blocks[i-1].nodes) == 1 &&
-			blocks[i].nodes[0].Type == xnethtml.ElementNode && blocks[i-1].nodes[0].Type == xnethtml.ElementNode {
-			tCur := strings.ToLower(blocks[i].nodes[0].Data)
-			tPrev := strings.ToLower(blocks[i-1].nodes[0].Data)
-			if (tCur == "ul" && tPrev == "ul") || (tCur == "ol" && tPrev == "ol") || (tCur == "blockquote" && tPrev == "blockquote") {
-				adjusted[i] = renderSafeRawHTMLNodes(blocks[i].nodes)
-			}
+		tag := singleElementTag(blocks[i])
+		if isFusibleBlockTag(tag) && singleElementTag(blocks[i-1]) == tag {
+			mdBlocks[i] = renderSafeRawHTMLNodes(blocks[i].nodes)
+			changed = true
 		}
 	}
-	full = assemble(adjusted)
-	if rendered, err = MarkdownToHTML(full); err == nil && EquivHTML(rendered, htmlSrc, baseURL) {
-		return full, nil
+	if changed {
+		if full, ok := tryCandidate(mdBlocks); ok {
+			return full, nil
+		}
 	}
 
-	for i := range blocks {
-		adjusted[i] = renderSafeRawHTMLNodes(blocks[i].nodes)
-	}
-	full = assemble(adjusted)
-	if rendered, err = MarkdownToHTML(full); err == nil && EquivHTML(rendered, htmlSrc, baseURL) {
-		return full, nil
-	}
-
-	for i := range blocks {
-		adjusted[i] = renderSafeRawHTMLNodesEscapeMath(blocks[i].nodes)
-	}
-	full = assemble(adjusted)
-	if rendered, err = MarkdownToHTML(full); err == nil && EquivHTML(rendered, htmlSrc, baseURL) {
-		return full, nil
+	for _, escapeMath := range []bool{false, true} {
+		for i := range blocks {
+			mdBlocks[i] = renderSafeRawHTMLNodesOpts(blocks[i].nodes, escapeMath)
+		}
+		if full, ok := tryCandidate(mdBlocks); ok {
+			return full, nil
+		}
 	}
 	return "", errors.New("cannot losslessly convert HTML to Markdown")
 }

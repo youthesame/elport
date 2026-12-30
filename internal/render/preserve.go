@@ -11,6 +11,18 @@ import (
 
 const maxLCSCells = 4_000_000
 
+type PreserveInput struct {
+	LocalBase       string
+	OutgoingBase    string
+	CurrentOutgoing string
+	RemoteBaseHTML  string
+	RemoteHTML      string
+	BaseURL         string
+	LocalizeBlock   func(string) (string, error)
+	FullLocalized   string
+	FullOutgoing    string
+}
+
 type PreserveResult struct {
 	Body          string
 	OutgoingBody  string
@@ -271,13 +283,6 @@ func splitLocalSourceChunks(src string) []sourceInterval {
 	return out
 }
 
-func applyOutgoing(s string, toOutgoing func(string) string) string {
-	if toOutgoing == nil {
-		return s
-	}
-	return toOutgoing(s)
-}
-
 func alignLocalIntervals(localBase, outgoingBase, currentOutgoing, baseURL string) ([]localInterval, bool, error) {
 	localChunks := splitLocalSourceChunks(localBase)
 	if len(localChunks) == 0 {
@@ -445,70 +450,31 @@ func isFusibleBlockTag(tag string) bool {
 	return tag == "ul" || tag == "ol" || tag == "blockquote"
 }
 
-func HTMLToMarkdownPreserving(
-	localBase string,
-	remoteBaseHTML string,
-	remoteHTML string,
-	baseURL string,
-	toOutgoing func(string) string,
-	localizeBlock func(string) (string, error),
-) (PreserveResult, error) {
-	out := applyOutgoing(localBase, toOutgoing)
-	return HTMLToMarkdownPreservingBases(localBase, out, out, remoteBaseHTML, remoteHTML, baseURL, localizeBlock, "", "", false)
-}
-
-func HTMLToMarkdownPreservingBases(
-	localBase string,
-	outgoingBase string,
-	currentOutgoing string,
-	remoteBaseHTML string,
-	remoteHTML string,
-	baseURL string,
-	localizeBlock func(string) (string, error),
-	precomputedFull string,
-	precomputedFullOutgoing string,
-	hasPrecomputed bool,
-) (PreserveResult, error) {
-	if outgoingBase == "" && localBase != "" {
-		outgoingBase = currentOutgoing
+func HTMLToMarkdownPreservingBases(in PreserveInput) (PreserveResult, error) {
+	outgoingBase := in.OutgoingBase
+	if outgoingBase == "" && in.LocalBase != "" {
+		outgoingBase = in.CurrentOutgoing
 	}
-	if EquivHTML(remoteBaseHTML, remoteHTML, baseURL) {
-		if outgoingBase == currentOutgoing {
-			return PreserveResult{Body: localBase, OutgoingBody: outgoingBase}, nil
+	if EquivHTML(in.RemoteBaseHTML, in.RemoteHTML, in.BaseURL) {
+		if outgoingBase == in.CurrentOutgoing {
+			return PreserveResult{Body: in.LocalBase, OutgoingBody: outgoingBase}, nil
 		}
 		baseFullHTML, berr := MarkdownToHTML(outgoingBase)
-		curFullHTML, cerr := MarkdownToHTML(currentOutgoing)
-		if berr == nil && cerr == nil && EquivHTML(curFullHTML, baseFullHTML, baseURL) {
-			return PreserveResult{Body: localBase, OutgoingBody: currentOutgoing}, nil
+		curFullHTML, cerr := MarkdownToHTML(in.CurrentOutgoing)
+		if berr == nil && cerr == nil && EquivHTML(curFullHTML, baseFullHTML, in.BaseURL) {
+			return PreserveResult{Body: in.LocalBase, OutgoingBody: in.CurrentOutgoing}, nil
 		}
 	}
 
-	fullLocalized := precomputedFull
-	fullOutgoing := precomputedFullOutgoing
-	if !hasPrecomputed && strings.TrimSpace(remoteHTML) != "" {
-		fullRemoteMD, err := HTMLToMarkdown(remoteHTML, baseURL)
-		if err != nil {
-			return PreserveResult{}, err
-		}
-		fullOutgoing = fullRemoteMD
-		fullLocalized = fullRemoteMD
-		if localizeBlock != nil && fullRemoteMD != "" {
-			fullLocalized, err = localizeBlock(fullRemoteMD)
-			if err != nil {
-				return PreserveResult{}, err
-			}
-		}
-	}
-
-	baseBlocks, err := splitTopBlocks(remoteBaseHTML, baseURL)
+	baseBlocks, err := splitTopBlocks(in.RemoteBaseHTML, in.BaseURL)
 	if err != nil {
 		return PreserveResult{}, err
 	}
-	newBlocks, err := splitTopBlocks(remoteHTML, baseURL)
+	newBlocks, err := splitTopBlocks(in.RemoteHTML, in.BaseURL)
 	if err != nil {
 		return PreserveResult{}, err
 	}
-	intervals, aligned, err := alignLocalIntervals(localBase, outgoingBase, currentOutgoing, baseURL)
+	intervals, aligned, err := alignLocalIntervals(in.LocalBase, outgoingBase, in.CurrentOutgoing, in.BaseURL)
 	if err != nil {
 		return PreserveResult{}, err
 	}
@@ -519,11 +485,11 @@ func HTMLToMarkdownPreservingBases(
 	}
 
 	if !aligned || totalIntervalBlocks != len(baseBlocks) || (len(baseBlocks) > 0 && len(newBlocks) > maxLCSCells/len(baseBlocks)) {
-		ambiguousRewrite := strings.TrimSpace(localBase) != "" && strings.TrimSpace(localBase) != strings.TrimSpace(fullLocalized)
+		ambiguousRewrite := strings.TrimSpace(in.LocalBase) != "" && strings.TrimSpace(in.LocalBase) != strings.TrimSpace(in.FullLocalized)
 		return PreserveResult{
-			Body:          fullLocalized,
-			OutgoingBody:  fullOutgoing,
-			LossyConflict: ambiguousRewrite || fullDocHasLocalLoss(outgoingBase, remoteBaseHTML, baseURL),
+			Body:          in.FullLocalized,
+			OutgoingBody:  in.FullOutgoing,
+			LossyConflict: ambiguousRewrite || fullDocHasLocalLoss(outgoingBase, in.RemoteBaseHTML, in.BaseURL),
 		}, nil
 	}
 
@@ -550,8 +516,8 @@ func HTMLToMarkdownPreservingBases(
 	}
 
 	localizePart := func(part string) (string, error) {
-		if localizeBlock != nil && part != "" {
-			localized, lerr := localizeBlock(part)
+		if in.LocalizeBlock != nil && part != "" {
+			localized, lerr := in.LocalizeBlock(part)
 			if lerr != nil {
 				return "", lerr
 			}
@@ -590,10 +556,7 @@ func HTMLToMarkdownPreservingBases(
 			}
 		}
 		blk := newBlocks[j]
-		part, ok := convertTopBlock(blk, baseURL)
-		if !ok {
-			part = renderSafeRawHTMLNodes(blk.nodes)
-		}
+		part := convertTopBlock(blk, in.BaseURL)
 		localized, err := localizePart(part)
 		if err != nil {
 			return PreserveResult{}, err
@@ -617,7 +580,7 @@ func HTMLToMarkdownPreservingBases(
 			}
 			baseSlice.WriteString(baseBlocks[iv.blockStart+k].html)
 		}
-		if hasHTMLComment(iv.renderedHTML) || HasLocalLoss(iv.wholeHTML, baseSlice.String(), baseURL) {
+		if hasHTMLComment(iv.renderedHTML) || HasLocalLoss(iv.wholeHTML, baseSlice.String(), in.BaseURL) {
 			lossyConflict = true
 			break
 		}
@@ -633,7 +596,7 @@ func HTMLToMarkdownPreservingBases(
 		if rerr != nil {
 			return false
 		}
-		assembledBlocks, serr := splitTopBlocks(rendered, baseURL)
+		assembledBlocks, serr := splitTopBlocks(rendered, in.BaseURL)
 		if serr != nil || len(assembledBlocks) != len(expectedCanons) {
 			return false
 		}
@@ -678,7 +641,7 @@ func HTMLToMarkdownPreservingBases(
 			outParts = adjusted
 			finalVerify = adjustedVerify
 		} else {
-			return PreserveResult{Body: fullLocalized, OutgoingBody: fullOutgoing, LossyConflict: true}, nil
+			return PreserveResult{Body: in.FullLocalized, OutgoingBody: in.FullOutgoing, LossyConflict: true}, nil
 		}
 	}
 
