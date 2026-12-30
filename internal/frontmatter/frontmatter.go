@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"os"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -233,8 +231,11 @@ func matchDelimiterAt(s string, pos int) (int, bool) {
 	if s[i] == '\n' {
 		return i + 1, true
 	}
-	if s[i] == '\r' && i+1 < len(s) && s[i+1] == '\n' {
-		return i + 2, true
+	if s[i] == '\r' {
+		if i+1 < len(s) && s[i+1] == '\n' {
+			return i + 2, true
+		}
+		return i + 1, true
 	}
 	return 0, false
 }
@@ -245,159 +246,87 @@ func findCloser(s string, from int) (int, int, bool) {
 		if end, ok := matchDelimiterAt(s, pos); ok {
 			return pos, end, true
 		}
-		nl := strings.IndexByte(s[pos:], '\n')
-		if nl < 0 {
+		i := pos
+		for i < len(s) && s[i] != '\n' && s[i] != '\r' {
+			i++
+		}
+		if i == len(s) {
 			break
 		}
-		pos += nl + 1
+		if s[i] == '\r' && i+1 < len(s) && s[i+1] == '\n' {
+			pos = i + 2
+		} else {
+			pos = i + 1
+		}
 	}
 	return 0, 0, false
 }
 
-func pyYAML11Bool(val string) (bool, bool) {
-	switch val {
-	case "y", "Y", "yes", "Yes", "YES", "true", "True", "TRUE", "on", "On", "ON":
-		return true, true
-	case "n", "N", "no", "No", "NO", "false", "False", "FALSE", "off", "Off", "OFF":
-		return false, true
-	default:
-		return false, false
+func splitFrontmatter(text string) (string, string, bool) {
+	document := strings.TrimPrefix(text, "\ufeff")
+	openerEnd, ok := matchDelimiterAt(document, 0)
+	if !ok {
+		return "", text, false
 	}
-}
-
-func pyYAML11Null(val string) bool {
-	switch val {
-	case "", "~", "null", "Null", "NULL":
-		return true
-	default:
-		return false
+	closerStart, closerEnd, ok := findCloser(document, openerEnd)
+	if !ok {
+		return "", text, false
 	}
-}
-
-func pyYAML11Int(val string) (int, bool) {
-	if val == "" {
-		return 0, false
+	body := document[closerEnd:]
+	if strings.HasPrefix(body, "\r\n") {
+		body = body[2:]
+	} else if strings.HasPrefix(body, "\r") || strings.HasPrefix(body, "\n") {
+		body = body[1:]
 	}
-	sign := 1
-	s := val
-	if s[0] == '+' {
-		s = s[1:]
-	} else if s[0] == '-' {
-		sign = -1
-		s = s[1:]
-	}
-	if s == "" {
-		return 0, false
-	}
-	clean := strings.ReplaceAll(s, "_", "")
-	if clean == "" {
-		return 0, false
-	}
-	if strings.HasPrefix(clean, "0x") || strings.HasPrefix(clean, "0X") {
-		n, err := strconv.ParseInt(clean[2:], 16, 64)
-		if err == nil {
-			return sign * int(n), true
-		}
-		return 0, false
-	}
-	if strings.HasPrefix(clean, "0b") || strings.HasPrefix(clean, "0B") {
-		n, err := strconv.ParseInt(clean[2:], 2, 64)
-		if err == nil {
-			return sign * int(n), true
-		}
-		return 0, false
-	}
-	if len(clean) > 1 && clean[0] == '0' {
-		for i := range len(clean) {
-			if clean[i] < '0' || clean[i] > '7' {
-				return 0, false
-			}
-		}
-		n, err := strconv.ParseInt(clean, 8, 64)
-		if err == nil {
-			return sign * int(n), true
-		}
-		return 0, false
-	}
-	allDec := true
-	for i := range len(clean) {
-		if clean[i] < '0' || clean[i] > '9' {
-			allDec = false
-			break
-		}
-	}
-	if allDec {
-		n, err := strconv.ParseInt(clean, 10, 64)
-		if err == nil {
-			return sign * int(n), true
-		}
-	}
-	return 0, false
-}
-
-func isYAML11Float(s string) bool {
-	return strings.ContainsAny(s, ".eE")
+	return document[openerEnd:closerStart], body, true
 }
 
 func decodeScalar(n *yaml.Node) any {
-	if n.Tag == "!!binary" {
-		return yamlBinary(n.Value)
-	}
-	if n.Style == 0 {
-		if n.Tag == "!!null" || pyYAML11Null(n.Value) {
-			return nil
-		}
-		if b, ok := pyYAML11Bool(n.Value); ok {
-			return b
-		}
-		if i, ok := pyYAML11Int(n.Value); ok {
-			return i
-		}
-		if n.Tag == "!!float" && isYAML11Float(n.Value) {
-			f, err := strconv.ParseFloat(strings.ReplaceAll(n.Value, "_", ""), 64)
-			if err == nil {
-				return f
-			}
-		}
-		return n.Value
-	}
 	switch n.Tag {
+	case "!!binary":
+		return yamlBinary(n.Value)
 	case "!!null":
 		return nil
-	case "!!bool":
-		b, _ := strconv.ParseBool(n.Value)
-		return b
-	case "!!int":
-		if i, ok := pyYAML11Int(n.Value); ok {
+	case "!!str", "!!timestamp":
+		return n.Value
+	case "!!int", "!!float":
+		if i, err := strconv.Atoi(strings.ReplaceAll(n.Value, "_", "")); err == nil {
 			return i
 		}
-	case "!!float":
-		if f, err := strconv.ParseFloat(strings.ReplaceAll(n.Value, "_", ""), 64); err == nil {
-			return f
-		}
+	}
+	var v any
+	if err := n.Decode(&v); err == nil {
+		return v
 	}
 	return n.Value
 }
 
-func pyKeyIdentity(v any) any {
-	switch x := v.(type) {
-	case bool:
-		if x {
-			return int64(1)
+func decodeMapping(n *yaml.Node, depth int) (Meta, map[string]*yaml.Node, error) {
+	m := NewMeta()
+	nodes := make(map[string]*yaml.Node, len(n.Content)/2)
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		kNode, vNode := n.Content[i], n.Content[i+1]
+		if kNode.Kind == yaml.AliasNode {
+			return Meta{}, nil, errors.New("found an alias")
 		}
-		return int64(0)
-	case int:
-		return int64(x)
-	case int64:
-		return x
-	case float64:
-		if !math.IsInf(x, 0) && !math.IsNaN(x) && math.Trunc(x) == x && x >= math.MinInt64 && x <= math.MaxInt64 {
-			return int64(x)
+		if kNode.Kind != yaml.ScalarNode {
+			return Meta{}, nil, fmt.Errorf("found unhashable key at line %d", kNode.Line)
 		}
-		return x
-	default:
-		return x
+		keyStr := kNode.Value
+		if kNode.Tag == "!!null" {
+			keyStr = "null"
+		}
+		if m.Has(keyStr) {
+			return Meta{}, nil, fmt.Errorf("found duplicate key %q", keyStr)
+		}
+		val, err := decodeNode(vNode, depth+1)
+		if err != nil {
+			return Meta{}, nil, err
+		}
+		m.Set(keyStr, val)
+		nodes[keyStr] = vNode
 	}
+	return m, nodes, nil
 }
 
 func decodeNode(n *yaml.Node, depth int) (any, error) {
@@ -431,57 +360,10 @@ func decodeNode(n *yaml.Node, depth int) (any, error) {
 		if n.Tag == "!!set" {
 			return yamlSet{}, nil
 		}
-		m := NewMeta()
-		seenKeys := map[any]bool{}
-		for i := 0; i+1 < len(n.Content); i += 2 {
-			kNode := n.Content[i]
-			vNode := n.Content[i+1]
-			if kNode.Kind == yaml.AliasNode {
-				return nil, errors.New("found an alias")
-			}
-			if kNode.Kind != yaml.ScalarNode {
-				return nil, fmt.Errorf("found unhashable key at line %d", kNode.Line)
-			}
-			kv := decodeScalar(kNode)
-			id := pyKeyIdentity(kv)
-			if seenKeys[id] {
-				return nil, fmt.Errorf("found duplicate key %q", pyString(kv))
-			}
-			seenKeys[id] = true
-			val, err := decodeNode(vNode, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			m.Set(pyString(kv), val)
-		}
-		return m, nil
+		m, _, err := decodeMapping(n, depth)
+		return m, err
 	default:
 		return nil, nil
-	}
-}
-
-func pyString(v any) string {
-	switch x := v.(type) {
-	case nil:
-		return "None"
-	case bool:
-		if x {
-			return "True"
-		}
-		return "False"
-	case int:
-		return strconv.Itoa(x)
-	case int64:
-		return strconv.FormatInt(x, 10)
-	case float64:
-		if math.Trunc(x) == x && !math.IsInf(x, 0) && !math.IsNaN(x) {
-			return fmt.Sprintf("%.1f", x)
-		}
-		return strconv.FormatFloat(x, 'g', -1, 64)
-	case string:
-		return x
-	default:
-		return fmt.Sprint(x)
 	}
 }
 
@@ -530,16 +412,10 @@ func checkPreParseDepth(raw string) error {
 }
 
 func Parse(text string) (Meta, string, error) {
-	document := strings.TrimPrefix(text, "\ufeff")
-	openerEnd, ok := matchDelimiterAt(document, 0)
+	rawYAML, body, ok := splitFrontmatter(text)
 	if !ok {
 		return NewMeta(), text, nil
 	}
-	closerStart, closerEnd, ok := findCloser(document, openerEnd)
-	if !ok {
-		return NewMeta(), text, nil
-	}
-	rawYAML := document[openerEnd:closerStart]
 	if err := checkPreParseDepth(rawYAML); err != nil {
 		return NewMeta(), "", fmt.Errorf("invalid frontmatter YAML: %w", err)
 	}
@@ -547,13 +423,19 @@ func Parse(text string) (Meta, string, error) {
 	if err := yaml.Unmarshal([]byte(rawYAML), &root); err != nil {
 		return NewMeta(), "", fmt.Errorf("invalid frontmatter YAML: %w", err)
 	}
-	decoded, err := decodeNode(&root, 0)
+	if root.Kind != yaml.DocumentNode || len(root.Content) == 0 {
+		return NewMeta(), text, nil
+	}
+	top := root.Content[0]
+	if top.Kind != yaml.MappingNode || top.Tag == "!!set" {
+		if _, err := decodeNode(top, 1); err != nil {
+			return NewMeta(), "", fmt.Errorf("invalid frontmatter YAML: %w", err)
+		}
+		return NewMeta(), text, nil
+	}
+	meta, nodes, err := decodeMapping(top, 1)
 	if err != nil {
 		return NewMeta(), "", fmt.Errorf("invalid frontmatter YAML: %w", err)
-	}
-	meta, ok := decoded.(Meta)
-	if !ok {
-		return NewMeta(), text, nil
 	}
 
 	var unknown []string
@@ -582,8 +464,15 @@ func Parse(text string) (Meta, string, error) {
 		meta.Values["date"] = d
 	}
 	for _, key := range []string{"title", "profile"} {
-		if v, exists := meta.Values[key]; exists && v != nil {
-			meta.Values[key] = pyString(v)
+		vNode, exists := nodes[key]
+		if !exists {
+			continue
+		}
+		if vNode.Kind != yaml.ScalarNode || vNode.Tag == "!!binary" {
+			return NewMeta(), "", fmt.Errorf("%s must be a scalar", key)
+		}
+		if vNode.Tag != "!!null" {
+			meta.Values[key] = vNode.Value
 		}
 	}
 	for _, key := range []string{"read", "write"} {
@@ -611,23 +500,23 @@ func Parse(text string) (Meta, string, error) {
 			meta.Values["tags"] = []any{tv}
 		}
 	}
-	if v, exists := meta.Values["attachments"]; exists {
-		var entries []any
-		switch av := v.(type) {
-		case nil:
-			entries = []any{}
-		case []any:
-			entries = av
+	if vNode, exists := nodes["attachments"]; exists {
+		var items []*yaml.Node
+		switch {
+		case vNode.Kind == yaml.ScalarNode && vNode.Tag == "!!null":
+		case vNode.Kind == yaml.SequenceNode:
+			items = vNode.Content
 		default:
-			entries = []any{av}
+			items = []*yaml.Node{vNode}
 		}
-		out := make([]string, 0, len(entries))
-		for _, entry := range entries {
-			switch e := entry.(type) {
-			case string:
-				out = append(out, e)
-			case int:
-				out = append(out, strconv.Itoa(e))
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			if item.Kind != yaml.ScalarNode {
+				return NewMeta(), "", errors.New("attachments must be a list of paths")
+			}
+			switch decodeScalar(item).(type) {
+			case string, int, int64:
+				out = append(out, item.Value)
 			default:
 				return NewMeta(), "", errors.New("attachments must be a list of paths")
 			}
@@ -635,12 +524,6 @@ func Parse(text string) (Meta, string, error) {
 		meta.Values["attachments"] = out
 	}
 
-	body := document[closerEnd:]
-	if strings.HasPrefix(body, "\r\n") {
-		body = body[2:]
-	} else if strings.HasPrefix(body, "\r") || strings.HasPrefix(body, "\n") {
-		body = body[1:]
-	}
 	return meta, body, nil
 }
 
@@ -741,20 +624,45 @@ func emitDoubleQuoted(s string) string {
 	return b.String()
 }
 
+func isYAMLKeyword(s string) bool {
+	switch s {
+	case "", "~", "null", "Null", "NULL",
+		"y", "Y", "yes", "Yes", "YES",
+		"n", "N", "no", "No", "NO",
+		"true", "True", "TRUE",
+		"false", "False", "FALSE",
+		"on", "On", "ON",
+		"off", "Off", "OFF",
+		".nan", ".NaN", ".NAN",
+		".inf", ".Inf", ".INF",
+		"+.inf", "+.Inf", "+.INF",
+		"-.inf", "-.Inf", "-.INF",
+		"<<":
+		return true
+	default:
+		return false
+	}
+}
+
+func isYAMLNumeric(s string) bool {
+	plain := strings.ReplaceAll(s, "_", "")
+	if plain == "" {
+		return false
+	}
+	if _, err := strconv.ParseInt(plain, 0, 64); err == nil {
+		return true
+	}
+	if _, err := strconv.ParseUint(plain, 0, 64); err == nil {
+		return true
+	}
+	if _, err := strconv.ParseFloat(plain, 64); err == nil {
+		return true
+	}
+	return false
+}
+
 func needsSingleQuote(s string) bool {
-	if s == "" {
-		return true
-	}
-	if pyYAML11Null(s) {
-		return true
-	}
-	if _, ok := pyYAML11Bool(s); ok {
-		return true
-	}
-	if _, ok := pyYAML11Int(s); ok {
-		return true
-	}
-	if _, err := strconv.ParseFloat(strings.ReplaceAll(s, "_", ""), 64); err == nil {
+	if isYAMLKeyword(s) || isYAMLNumeric(s) {
 		return true
 	}
 	if strings.HasPrefix(s, " ") || strings.HasSuffix(s, " ") || strings.HasPrefix(s, "\t") || strings.HasSuffix(s, "\t") {
@@ -877,70 +785,7 @@ func Render(meta Meta, body string) string {
 	return b.String()
 }
 
-func matchDelimiterRawAt(s string, pos int) (int, bool) {
-	if !strings.HasPrefix(s[pos:], "---") {
-		return 0, false
-	}
-	i := pos + 3
-	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
-		i++
-	}
-	if i == len(s) {
-		return i, true
-	}
-	if s[i] == '\n' {
-		return i + 1, true
-	}
-	if s[i] == '\r' {
-		if i+1 < len(s) && s[i+1] == '\n' {
-			return i + 2, true
-		}
-		return i + 1, true
-	}
-	return 0, false
-}
-
-func findCloserRaw(s string, from int) (int, int, bool) {
-	pos := from
-	for pos <= len(s) {
-		if end, ok := matchDelimiterRawAt(s, pos); ok {
-			return pos, end, true
-		}
-		i := pos
-		for i < len(s) && s[i] != '\n' && s[i] != '\r' {
-			i++
-		}
-		if i == len(s) {
-			break
-		}
-		if s[i] == '\r' && i+1 < len(s) && s[i+1] == '\n' {
-			pos = i + 2
-		} else {
-			pos = i + 1
-		}
-	}
-	return 0, 0, false
-}
-
 func RawBody(text string) string {
-	document := strings.TrimPrefix(text, "\ufeff")
-	openerEnd, ok := matchDelimiterRawAt(document, 0)
-	if !ok {
-		return text
-	}
-	_, closerEnd, ok := findCloserRaw(document, openerEnd)
-	if !ok {
-		return text
-	}
-	body := document[closerEnd:]
-	if strings.HasPrefix(body, "\r\n") {
-		body = body[2:]
-	} else if strings.HasPrefix(body, "\r") || strings.HasPrefix(body, "\n") {
-		body = body[1:]
-	}
+	_, body, _ := splitFrontmatter(text)
 	return body
-}
-
-func KeysEqual(a, b []string) bool {
-	return slices.Equal(a, b)
 }
