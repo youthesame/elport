@@ -227,7 +227,7 @@ func cloneOne(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env E
 	if err != nil {
 		return err
 	}
-	entity, eid, err := parseRemoteTarget(cmd.ID, cmd.Entity, defaultEntity, c)
+	entity, eid, err := sync.ResolveRemoteTarget(cmd.ID, cmd.Entity, defaultEntity, c.Root())
 	if err != nil {
 		return err
 	}

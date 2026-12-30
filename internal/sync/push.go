@@ -35,6 +35,58 @@ type docLinkTarget struct {
 	id      int
 }
 
+func resolveLocalEntityMeta(fullPath, displayPath string, meta frontmatter.Meta, workDir string, fallbackCfg *config.Data, stderr io.Writer) (docLinkTarget, error) {
+	wd := workDir
+	if wd == "" {
+		wd, _ = os.Getwd()
+	}
+	own, err := config.Load(wd, filepath.Dir(fullPath), stderr)
+	if err != nil && fallbackCfg == nil {
+		return docLinkTarget{}, err
+	}
+	cfgForEntity := own
+	if err != nil || cfgForEntity == nil {
+		cfgForEntity = fallbackCfg
+	}
+	entity := "experiments"
+	if cfgForEntity != nil {
+		if cfgEnt, ok := cfgForEntity.Raw["entity"].(string); ok && cfgEnt != "" {
+			entity = cfgEnt
+		}
+	}
+	if metaEnt, ok := meta.Values["entity"].(string); ok && metaEnt != "" {
+		entity = metaEnt
+	}
+	if _, valid := EntityPages[entity]; !valid {
+		return docLinkTarget{}, fmt.Errorf("linked document has an invalid entity: %s", displayPath)
+	}
+	prof := metaProfile(meta)
+	var (
+		baseURL string
+		baseErr error
+	)
+	if err == nil && own != nil {
+		_, baseURL, _, baseErr = config.BaseTarget(own, "", prof)
+	} else {
+		baseErr = err
+	}
+	if baseErr != nil && fallbackCfg != nil {
+		_, baseURL, _, baseErr = config.BaseTarget(fallbackCfg, "", prof)
+	}
+	if baseErr != nil {
+		return docLinkTarget{}, baseErr
+	}
+	targetID, err := frontmatter.ValidateID(meta.Values["id"])
+	if err != nil {
+		return docLinkTarget{}, err
+	}
+	return docLinkTarget{
+		baseURL: strings.TrimRight(baseURL, "/"),
+		entity:  entity,
+		id:      targetID,
+	}, nil
+}
+
 func resolveDocumentLinks(refs []transclude.Reference, workDir string, stderr io.Writer) (map[string]string, []docLinkTarget, error) {
 	urls := map[string]string{}
 	var targets []docLinkTarget
@@ -55,34 +107,12 @@ func resolveDocumentLinks(refs []transclude.Reference, workDir string, stderr io
 		if err != nil {
 			return nil, nil, err
 		}
-		own, err := config.Load(wd, filepath.Dir(ref.Doc), stderr)
+		target, err := resolveLocalEntityMeta(ref.Doc, ref.Path, meta, wd, nil, stderr)
 		if err != nil {
 			return nil, nil, err
 		}
-		entity := "experiments"
-		if cfgEnt, ok := own.Raw["entity"].(string); ok && cfgEnt != "" {
-			entity = cfgEnt
-		}
-		if metaEnt, ok := meta.Values["entity"].(string); ok && metaEnt != "" {
-			entity = metaEnt
-		}
-		if _, valid := EntityPages[entity]; !valid {
-			return nil, nil, fmt.Errorf("linked document has an invalid entity: %s", ref.Path)
-		}
-		_, baseURL, _, err := config.BaseTarget(own, "", metaProfile(meta))
-		if err != nil {
-			return nil, nil, err
-		}
-		targetID, err := frontmatter.ValidateID(meta.Values["id"])
-		if err != nil {
-			return nil, nil, err
-		}
-		urls[ref.Doc] = EntityURL(baseURL, entity, targetID)
-		targets = append(targets, docLinkTarget{
-			baseURL: strings.TrimRight(baseURL, "/"),
-			entity:  entity,
-			id:      targetID,
-		})
+		urls[ref.Doc] = EntityURL(target.baseURL, target.entity, target.id)
+		targets = append(targets, target)
 	}
 	return urls, targets, nil
 }
@@ -377,12 +407,7 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 	}
 
 	ignore := ignoreLayers(cfg)
-	var localPlan *plan.LocalResult
-	if targetCT == 1 {
-		localPlan, err = plan.LocalCandidatesHTML(string(doc.Body), filepath.Dir(docPath), ignore, metaAttachments(meta), stderr)
-	} else {
-		localPlan, err = plan.LocalCandidates(string(doc.Body), filepath.Dir(docPath), ignore, metaAttachments(meta), stderr)
-	}
+	localPlan, err := planLocalForCT(string(doc.Body), filepath.Dir(docPath), ignore, metaAttachments(meta), targetCT, stderr)
 	if err != nil {
 		return "", err
 	}
@@ -533,23 +558,11 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		}
 	}
 
-	remoteSources := remoteSourcesForPlan(remoteDoc, saved, remoteBody)
-	var extraRemotePaths []string
-	if remote != nil {
-		extraRemotePaths = extractRemotePathsForBody(string(remoteBody), curCT, baseURL)
-	}
-	allRemotePaths := mergeUniqueStrings(savedStringList(saved, "remote_paths"), extraRemotePaths)
-	approved, err := plan.ApproveFromLocalSources(
-		localPlan,
-		filepath.Dir(docPath),
-		ignore,
-		remoteSources,
-		allRemotePaths,
-		stderr,
-	)
+	up, err := approveLocalUploads(localPlan, filepath.Dir(docPath), remote != nil, remoteDoc, saved, remoteBody, curCT, baseURL, stderr)
 	if err != nil {
 		return "", err
 	}
+	approved := up.approved
 	linkURLs, linkTargets, err := resolveDocumentLinks(approved.Refs, opts.WorkDir, stderr)
 	if err != nil {
 		return "", err
@@ -560,18 +573,9 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 			return "", err
 		}
 	}
-	reused := map[string]transclude.Upload{}
-	var newUploads []plan.ApprovedUploadPath
-	if len(approved.Files) > 0 {
-		index := IndexUploads(uploads)
-		for _, ap := range approved.Files {
-			if matched, ok := index.Match(ap.Path()); ok {
-				reused[ap.Path()] = matched
-			} else {
-				newUploads = append(newUploads, ap)
-			}
-		}
-	}
+	up.matchUploads(uploads)
+	reused := up.reused
+	newUploads := up.newUploads
 
 	if opts.DryRun {
 		parts := make([]string, 0, 1+len(approved.Files))
@@ -829,7 +833,7 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		if hasKey(saved, "pending_outgoing") {
 			provisional["pending_outgoing"] = strField(saved, "pending_outgoing")
 		}
-		if rememberedPre := rememberRemotePathsForSources(saved, baseURL, extraRemotePaths, remoteSources...); len(rememberedPre) > 0 {
+		if rememberedPre := rememberRemotePathsForSources(saved, baseURL, up.extraRemotePaths, up.remoteSources...); len(rememberedPre) > 0 {
 			provisional["remote_paths"] = rememberedPre
 		}
 		if err := SaveState(baseURL, doc.Entity, eid, docPath, provisional); err != nil {
@@ -884,7 +888,7 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 	if targetCT == 1 && len(selectedURLs) > 0 {
 		record["attachment_urls"] = selectedURLs
 	}
-	remembered := rememberRemotePathsForSources(saved, baseURL, extraRemotePaths, remoteSources...)
+	remembered := rememberRemotePathsForSources(saved, baseURL, up.extraRemotePaths, up.remoteSources...)
 	if len(remembered) > 0 {
 		record["remote_paths"] = remembered
 	}

@@ -68,9 +68,13 @@ func TestReadOnlyClientAllowsGetsAndRefusesWritesBeforeHTTP(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "data.csv"), []byte("ok"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	approved, err := plan.Approve("[d](data.csv)\n", dir, nil, nil, nil, nil, nil)
+	local, err := plan.LocalCandidates("[d](data.csv)\n", dir, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("LocalCandidates: %v", err)
+	}
+	approved, err := plan.ApproveFromLocalSources(local, dir, nil, nil, nil)
 	if err != nil || len(approved.Files) != 1 {
-		t.Fatalf("Approve: %v", err)
+		t.Fatalf("ApproveFromLocalSources: %v", err)
 	}
 	refused := map[string]func() error{
 		"Create":     func() error { _, err := c.Create(ctx, "experiments", "t", 1); return err },

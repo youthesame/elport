@@ -159,14 +159,7 @@ func strField(m map[string]any, key string) string {
 	}
 }
 
-func intField(m map[string]any, key string) (int, bool) {
-	if m == nil {
-		return 0, false
-	}
-	v, ok := m[key]
-	if !ok || v == nil {
-		return 0, false
-	}
+func anyToInt(v any) (int, bool) {
 	switch x := v.(type) {
 	case int:
 		return x, true
@@ -175,15 +168,26 @@ func intField(m map[string]any, key string) (int, bool) {
 	case float64:
 		return int(x), true
 	case json.Number:
-		if n, err := x.Int64(); err == nil {
-			return int(n), true
-		}
+		n, err := x.Int64()
+		return int(n), err == nil
 	case string:
-		if n, err := strconv.Atoi(x); err == nil {
-			return n, true
+		n, err := strconv.Atoi(strings.TrimSpace(x))
+		return n, err == nil
+	default:
+		if num, ok := v.(interface{ Int64() (int64, error) }); ok {
+			if n, err := num.Int64(); err == nil {
+				return int(n), true
+			}
 		}
+		return 0, false
 	}
-	return 0, false
+}
+
+func intField(m map[string]any, key string) (int, bool) {
+	if m == nil {
+		return 0, false
+	}
+	return anyToInt(m[key])
 }
 
 func truthyField(m map[string]any, key string) bool {
@@ -387,6 +391,43 @@ func ParseEntityURL(rawURL, baseURL string) (string, int, error) {
 		return "", 0, err
 	}
 	return entity, validID, nil
+}
+
+func ResolveRemoteTarget(raw, explicitEntity, defaultEntity, baseURL string) (string, int, error) {
+	if explicitEntity != "" {
+		if _, ok := EntityPages[explicitEntity]; !ok {
+			return "", 0, errors.New("entity must be one of: experiments, items")
+		}
+	}
+	if strings.Contains(raw, "://") {
+		entity, eid, err := ParseEntityURL(raw, baseURL)
+		if err != nil {
+			return "", 0, err
+		}
+		if explicitEntity != "" && explicitEntity != entity {
+			return "", 0, fmt.Errorf("entity mismatch between URL (%s) and entity (%s)", entity, explicitEntity)
+		}
+		return entity, eid, nil
+	}
+	num, err := strconv.Atoi(raw)
+	if err != nil {
+		return "", 0, errors.New("id must be a positive Entity ID or an Entity URL")
+	}
+	eid, err := frontmatter.ValidateID(num)
+	if err != nil {
+		return "", 0, err
+	}
+	entity := explicitEntity
+	if entity == "" {
+		entity = defaultEntity
+	}
+	if entity == "" {
+		entity = "experiments"
+	}
+	if _, ok := EntityPages[entity]; !ok {
+		return "", 0, errors.New("entity must be one of: experiments, items")
+	}
+	return entity, eid, nil
 }
 
 func samePath(a, b string) bool {

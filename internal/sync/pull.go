@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -229,15 +228,7 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		return "", errors.New(msg)
 	}
 
-	nameSet := map[string]bool{}
-	for _, u := range used {
-		nameSet[transclude.UploadName(u)] = true
-	}
-	names := make([]string, 0, len(nameSet))
-	for n := range nameSet {
-		names = append(names, n)
-	}
-	sort.Strings(names)
+	names := sortedUploadNames(used)
 	var newFiles []string
 	regularExisting := make(map[string]bool, len(names))
 	for _, n := range names {

@@ -373,23 +373,8 @@ func linkedDocument(root docRoot, value string) (string, string, bool, error) {
 	if !isRegularFile(target) || root.exposesHidden(raw, target) {
 		return "", "", false, nil
 	}
-	f, err := os.Open(target)
-	if err != nil {
-		return "", "", false, nil
-	}
-	var head [6]byte
-	n, _ := f.Read(head[:])
-	_ = f.Close()
-	if !frontmatter.HasOpener(head[:n]) {
-		return "", "", false, nil
-	}
-	rawBytes, err := os.ReadFile(target)
-	if err != nil || !utf8.Valid(rawBytes) {
-		return "", "", false, nil
-	}
-	normalized := strings.ReplaceAll(strings.ReplaceAll(string(rawBytes), "\r\n", "\n"), "\r", "\n")
-	meta, _, err := frontmatter.Parse(normalized)
-	if err != nil || meta.Len() == 0 {
+	meta, ok := frontmatter.ReadFileMeta(target)
+	if !ok {
 		return "", "", false, nil
 	}
 	prof, _ := meta.Values["profile"].(string)

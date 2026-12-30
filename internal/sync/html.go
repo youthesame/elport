@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/youthesame/elport/internal/config"
 	"github.com/youthesame/elport/internal/frontmatter"
@@ -275,59 +274,15 @@ func resolveLocalDocEntity(fullPath string, cfg *config.Data) (string, string, i
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return "", "", 0, false
 	}
-	raw, err := os.ReadFile(fullPath)
-	if err != nil || !utf8.Valid(raw) || !frontmatter.HasOpener(raw) {
+	meta, ok := frontmatter.DocumentMeta(fullPath)
+	if !ok {
 		return "", "", 0, false
 	}
-	normalized := strings.ReplaceAll(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\r", "\n")
-	meta, _, err := frontmatter.Parse(normalized)
-	if err != nil || meta.Len() == 0 || !meta.Has("id") {
+	target, err := resolveLocalEntityMeta(fullPath, fullPath, meta, "", cfg, io.Discard)
+	if err != nil || target.id <= 0 {
 		return "", "", 0, false
 	}
-	prof := metaProfile(meta)
-	if prof == "" {
-		return "", "", 0, false
-	}
-	targetID, err := frontmatter.ValidateID(meta.Values["id"])
-	if err != nil || targetID <= 0 {
-		return "", "", 0, false
-	}
-	wd, _ := os.Getwd()
-	own, ownErr := config.Load(wd, filepath.Dir(fullPath), io.Discard)
-	entity := "experiments"
-	if ownErr == nil && own != nil {
-		if cfgEnt, ok := own.Raw["entity"].(string); ok && cfgEnt != "" {
-			entity = cfgEnt
-		}
-	} else if cfg != nil {
-		if cfgEnt, ok := cfg.Raw["entity"].(string); ok && cfgEnt != "" {
-			entity = cfgEnt
-		}
-	}
-	if metaEnt, ok := meta.Values["entity"].(string); ok && metaEnt != "" {
-		entity = metaEnt
-	}
-	if _, valid := EntityPages[entity]; !valid {
-		return "", "", 0, false
-	}
-	var targetBaseURL string
-	resolved := false
-	if ownErr == nil && own != nil {
-		if _, bu, _, berr := config.BaseTarget(own, "", prof); berr == nil {
-			targetBaseURL = bu
-			resolved = true
-		}
-	}
-	if !resolved && cfg != nil {
-		if _, bu, _, berr := config.BaseTarget(cfg, "", prof); berr == nil {
-			targetBaseURL = bu
-			resolved = true
-		}
-	}
-	if !resolved {
-		return "", "", 0, false
-	}
-	return targetBaseURL, entity, targetID, true
+	return target.baseURL, target.entity, target.id, true
 }
 
 func matchesLocalDocTarget(docDir, rawLocalPath, wantBaseURL, wantEntity string, wantID int, cfg *config.Data) bool {
@@ -724,26 +679,17 @@ func tryAdoptNoBase(
 	}
 	docDir := filepath.Dir(doc.Path)
 	ignore := ignoreLayers(cfg)
-	var (
-		localPlan *plan.LocalResult
-		err       error
-	)
-	if targetCT == 1 {
-		localPlan, err = plan.LocalCandidatesHTML(string(doc.Body), docDir, ignore, metaAttachments(doc.Meta), io.Discard)
-	} else {
-		localPlan, err = plan.LocalCandidates(string(doc.Body), docDir, ignore, metaAttachments(doc.Meta), io.Discard)
-	}
+	localPlan, err := planLocalForCT(string(doc.Body), docDir, ignore, metaAttachments(doc.Meta), targetCT, io.Discard)
 	if err != nil {
 		return nil
 	}
 	remoteBody := RemoteBody(strField(remoteDoc, "body"))
-	extraPaths := extractRemotePathsForBody(string(remoteBody), curCT, baseURL)
-	allRemotePaths := mergeUniqueStrings(savedStringList(saved, "remote_paths"), extraPaths)
-	approved, err := plan.ApproveFromLocalSources(localPlan, docDir, ignore, remoteSourcesForPlan(remoteDoc, saved, remoteBody), allRemotePaths, io.Discard)
+	up, err := approveLocalUploads(localPlan, docDir, true, remoteDoc, saved, remoteBody, curCT, baseURL, io.Discard)
 	if err != nil {
 		return nil
 	}
-	index := IndexUploads(uploads)
+	up.matchUploads(uploads)
+	approved := up.approved
 	urls := map[string]string{}
 	for _, ref := range approved.Refs {
 		if ref.File == "" {
@@ -752,7 +698,7 @@ func tryAdoptNoBase(
 		if _, done := urls[ref.File]; done {
 			continue
 		}
-		matched, ok := index.Match(ref.File)
+		matched, ok := up.reused[ref.File]
 		if !ok {
 			return nil
 		}
@@ -776,7 +722,7 @@ func tryAdoptNoBase(
 	}
 	for _, ap := range approved.Files {
 		if _, exists := urls[ap.Path()]; !exists {
-			if matched, ok := index.Match(ap.Path()); ok {
+			if matched, ok := up.reused[ap.Path()]; ok {
 				urls[ap.Path()] = transclude.DownloadURL(baseURL, matched)
 			}
 		}

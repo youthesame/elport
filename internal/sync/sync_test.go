@@ -115,6 +115,31 @@ func TestParseEntityURLStrictValidation(t *testing.T) {
 	}
 }
 
+func TestResolveRemoteTarget(t *testing.T) {
+	const base = "https://elab.example.test"
+	if ent, id, err := sync.ResolveRemoteTarget("42", "", "items", base); err != nil || ent != "items" || id != 42 {
+		t.Fatalf("numeric default entity: got (%q, %d, %v)", ent, id, err)
+	}
+	if ent, id, err := sync.ResolveRemoteTarget("42", "", "", base); err != nil || ent != "experiments" || id != 42 {
+		t.Fatalf("numeric fallback entity: got (%q, %d, %v)", ent, id, err)
+	}
+	if ent, id, err := sync.ResolveRemoteTarget(base+"/database.php?mode=view&id=9", "", "experiments", base); err != nil || ent != "items" || id != 9 {
+		t.Fatalf("URL entity override: got (%q, %d, %v)", ent, id, err)
+	}
+	if _, _, err := sync.ResolveRemoteTarget(base+"/database.php?mode=view&id=9", "experiments", "", base); err == nil || !strings.Contains(err.Error(), "entity mismatch") {
+		t.Fatalf("URL/entity mismatch: got %v", err)
+	}
+	if _, _, err := sync.ResolveRemoteTarget("42", "bogus", "", base); err == nil || !strings.Contains(err.Error(), "entity must be one of") {
+		t.Fatalf("invalid explicit entity: got %v", err)
+	}
+	if _, _, err := sync.ResolveRemoteTarget("abc", "", "experiments", base); err == nil {
+		t.Fatal("non-numeric non-URL target must fail")
+	}
+	if _, _, err := sync.ResolveRemoteTarget("0", "", "experiments", base); err == nil {
+		t.Fatal("non-positive ID must fail")
+	}
+}
+
 func TestStatusDiffFetchViewSnapshotAndComments(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

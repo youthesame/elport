@@ -23,8 +23,15 @@ func TestZeroApprovedUploadPathIsInvalid(t *testing.T) {
 	}
 }
 
-func TestApproveBlocksRemoteLinkedUnlessListed(t *testing.T) {
+func approvedByPath(files []plan.ApprovedUploadPath) map[string]plan.ApprovedUploadPath {
+	out := make(map[string]plan.ApprovedUploadPath, len(files))
+	for _, ap := range files {
+		out[ap.Path()] = ap
+	}
+	return out
+}
 
+func TestApproveBlocksRemoteLinkedUnlessListed(t *testing.T) {
 	dir := t.TempDir()
 	localFile := filepath.Join(dir, "mine.png")
 	remoteLinked := filepath.Join(dir, "planted.csv")
@@ -36,42 +43,73 @@ func TestApproveBlocksRemoteLinkedUnlessListed(t *testing.T) {
 	}
 
 	body := "![a](mine.png) [b](./planted.csv) [c](approved.csv)\n"
-	remoteBodies := []string{"[planted](planted.csv) [ok](approved.csv)\n"}
-	var warn bytes.Buffer
-
-	res, err := plan.Approve(body, dir, nil, []string{"approved.csv"}, remoteBodies, nil, &warn)
-	if err != nil {
-		t.Fatalf("Approve: %v", err)
-	}
-	if !strings.Contains(warn.String(), "linked from the remote body") || !strings.Contains(warn.String(), "./planted.csv") {
-		t.Errorf("expected remote-linked warning, got %q", warn.String())
-	}
-
 	resolvedMine := transclude.ResolveNonStrict(localFile)
 	resolvedPlanted := transclude.ResolveNonStrict(remoteLinked)
 	resolvedApproved := transclude.ResolveNonStrict(listedRemote)
 
-	if len(res.Files) != 2 {
-		t.Fatalf("expected 2 approved files, got %d (%+v)", len(res.Files), res.Files)
+	cases := []struct {
+		name         string
+		html         bool
+		remoteSource plan.RemoteSource
+	}{
+		{
+			name:         "markdown",
+			html:         false,
+			remoteSource: plan.RemoteSource{Body: "[planted](planted.csv) [ok](approved.csv)\n", ContentType: 2},
+		},
+		{
+			name:         "html",
+			html:         true,
+			remoteSource: plan.RemoteSource{Body: `<p><a href="planted.csv">planted</a> <a href="approved.csv">ok</a></p>`, ContentType: 1},
+		},
 	}
-	if !res.ByPath[resolvedMine].Valid() {
-		t.Error("expected mine.png to be approved")
-	}
-	if !res.ByPath[resolvedApproved].Valid() {
-		t.Error("expected listed approved.csv to be approved")
-	}
-	if res.ByPath[resolvedPlanted].Valid() {
-		t.Error("remote-linked planted.csv must not be approved")
-	}
-	if res.Refs[1].File != "" {
-		t.Errorf("expected remote-linked ref.File to be cleared, got %q", res.Refs[1].File)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				local *plan.LocalResult
+				err   error
+				warn  bytes.Buffer
+			)
+			if tc.html {
+				local, err = plan.LocalCandidatesHTML(body, dir, nil, []string{"approved.csv"}, &warn)
+			} else {
+				local, err = plan.LocalCandidates(body, dir, nil, []string{"approved.csv"}, &warn)
+			}
+			if err != nil {
+				t.Fatalf("LocalCandidates: %v", err)
+			}
+			res, err := plan.ApproveFromLocalSources(local, dir, []plan.RemoteSource{tc.remoteSource}, nil, &warn)
+			if err != nil {
+				t.Fatalf("ApproveFromLocalSources: %v", err)
+			}
+			if !strings.Contains(warn.String(), "linked from the remote body") || !strings.Contains(warn.String(), "./planted.csv") {
+				t.Errorf("expected remote-linked warning, got %q", warn.String())
+			}
+
+			if len(res.Files) != 2 {
+				t.Fatalf("expected 2 approved files, got %d (%+v)", len(res.Files), res.Files)
+			}
+			byPath := approvedByPath(res.Files)
+			if !byPath[resolvedMine].Valid() {
+				t.Error("expected mine.png to be approved")
+			}
+			if !byPath[resolvedApproved].Valid() {
+				t.Error("expected listed approved.csv to be approved")
+			}
+			if byPath[resolvedPlanted].Valid() {
+				t.Error("remote-linked planted.csv must not be approved")
+			}
+			if res.Refs[1].File != "" {
+				t.Errorf("expected remote-linked ref.File to be cleared, got %q", res.Refs[1].File)
+			}
+		})
 	}
 }
 
 func TestApproveFromLocalRejectsUnvalidatedAndCaseInsensitiveRemoteLinked(t *testing.T) {
-
 	var forged plan.LocalResult
-	if _, err := plan.ApproveFromLocal(&forged, t.TempDir(), nil, nil, nil, nil); err == nil {
+	if _, err := plan.ApproveFromLocalSources(&forged, t.TempDir(), nil, nil, nil); err == nil {
 		t.Fatal("expected unvalidated LocalResult to be rejected")
 	}
 
@@ -87,9 +125,13 @@ func TestApproveFromLocalRejectsUnvalidatedAndCaseInsensitiveRemoteLinked(t *tes
 	}
 
 	var warn bytes.Buffer
-	res, err := plan.Approve("[d](./data.csv#top)\n", dir, nil, nil, []string{"[r](DATA.csv)\n"}, nil, &warn)
+	local, err := plan.LocalCandidates("[d](./data.csv#top)\n", dir, nil, nil, &warn)
 	if err != nil {
-		t.Fatalf("Approve: %v", err)
+		t.Fatalf("LocalCandidates: %v", err)
+	}
+	res, err := plan.ApproveFromLocalSources(local, dir, []plan.RemoteSource{{Body: "[r](DATA.csv)\n", ContentType: 2}}, nil, &warn)
+	if err != nil {
+		t.Fatalf("ApproveFromLocalSources: %v", err)
 	}
 	if len(res.Files) != 0 {
 		t.Fatalf("expected case-variant remote-linked path to be excluded, got %+v", res.Files)
@@ -97,15 +139,18 @@ func TestApproveFromLocalRejectsUnvalidatedAndCaseInsensitiveRemoteLinked(t *tes
 }
 
 func TestApprovedUploadPathRejectsPostApprovalSwap(t *testing.T) {
-
 	dir := t.TempDir()
 	target := filepath.Join(dir, "data.csv")
 	if err := os.WriteFile(target, []byte("original"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	res, err := plan.Approve("[d](data.csv)\n", dir, nil, nil, nil, nil, nil)
+	local, err := plan.LocalCandidates("[d](data.csv)\n", dir, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("LocalCandidates: %v", err)
+	}
+	res, err := plan.ApproveFromLocalSources(local, dir, nil, nil, nil)
 	if err != nil || len(res.Files) != 1 {
-		t.Fatalf("Approve failed: res=%+v err=%v", res, err)
+		t.Fatalf("ApproveFromLocalSources failed: res=%+v err=%v", res, err)
 	}
 	approved := res.Files[0]
 
@@ -140,7 +185,6 @@ func TestApprovedUploadPathRejectsPostApprovalSwap(t *testing.T) {
 }
 
 func TestApproveFromLocalSourcesBlocksHTMLBacktickRemoteLinkedPath(t *testing.T) {
-
 	dir := t.TempDir()
 	for _, name := range []string{"mine.png", "planted.csv", "t"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("data"), 0o644); err != nil {
@@ -156,7 +200,6 @@ func TestApproveFromLocalSourcesBlocksHTMLBacktickRemoteLinkedPath(t *testing.T)
 	res, err := plan.ApproveFromLocalSources(
 		local,
 		dir,
-		nil,
 		[]plan.RemoteSource{{Body: "<p>`<img src=\"planted.csv\">`</p>", ContentType: 1}},
 		nil,
 		&warn,

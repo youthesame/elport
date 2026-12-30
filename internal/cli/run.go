@@ -400,32 +400,6 @@ func isExistingFile(text string) (bool, error) {
 	return false, errors.New("cannot inspect local target path")
 }
 
-func parseRemoteTarget(raw, explicitEntity, defaultEntity string, c *client.Client) (string, int, error) {
-	if strings.Contains(raw, "://") {
-		entity, eid, err := sync.ParseEntityURL(raw, c.Root())
-		if err != nil {
-			return "", 0, err
-		}
-		if explicitEntity != "" && explicitEntity != entity {
-			return "", 0, fmt.Errorf("entity mismatch between URL (%s) and --entity (%s)", entity, explicitEntity)
-		}
-		return entity, eid, nil
-	}
-	num, err := strconv.Atoi(raw)
-	if err != nil {
-		return "", 0, errors.New("invalid entity id or URL")
-	}
-	eid, err := frontmatter.ValidateID(num)
-	if err != nil {
-		return "", 0, err
-	}
-	entity := explicitEntity
-	if entity == "" {
-		entity = defaultEntity
-	}
-	return entity, eid, nil
-}
-
 type clientCacheKey struct {
 	baseURL   string
 	verifySSL bool
@@ -520,18 +494,23 @@ func writeJSON(w io.Writer, v any) error {
 	return enc.Encode(v)
 }
 
-func entityTarget(raw string, cmd *Command, stderr io.Writer, env Env) (string, int, *client.Client, error) {
-	if isRemoteTarget(raw) {
+func entityTargetWith(raw string, remote bool, cmd *Command, checkLocal func(*config.Data) error, stderr io.Writer, env Env) (string, int, *client.Client, error) {
+	if remote {
 		defaultEntity, c, err := browseTarget(cmd, stderr, env)
 		if err != nil {
 			return "", 0, nil, err
 		}
-		entity, eid, err := parseRemoteTarget(raw, cmd.Entity, defaultEntity, c)
+		entity, eid, err := sync.ResolveRemoteTarget(raw, cmd.Entity, defaultEntity, c.Root())
 		return entity, eid, c, err
 	}
 	data, doc, err := loadDocument(raw, cmd.Entity, stderr, env)
 	if err != nil {
 		return "", 0, nil, err
+	}
+	if checkLocal != nil {
+		if err := checkLocal(data); err != nil {
+			return "", 0, nil, err
+		}
 	}
 	if !doc.HasID {
 		return "", 0, nil, errors.New("id is required")
@@ -539,6 +518,10 @@ func entityTarget(raw string, cmd *Command, stderr io.Writer, env Env) (string, 
 	metaProf, _ := doc.Meta.Values["profile"].(string)
 	_, c, err := resolveClientCached(data, cmd.Profile, metaProf, stderr, env, nil)
 	return doc.Entity, doc.ID, c, err
+}
+
+func entityTarget(raw string, cmd *Command, stderr io.Writer, env Env) (string, int, *client.Client, error) {
+	return entityTargetWith(raw, isRemoteTarget(raw), cmd, nil, stderr, env)
 }
 
 func runView(ctx context.Context, cmd *Command, stdout, stderr io.Writer, env Env) error {
@@ -630,42 +613,29 @@ func runComments(ctx context.Context, cmd *Command, stdout, stderr io.Writer, en
 			remote = false
 		}
 	}
-	if remote {
-		if cmd.Name == "comment" && strings.TrimSpace(cmd.Text) == "" {
+	var checkLocal func(*config.Data) error
+	if cmd.Name == "comment" {
+		if remote && strings.TrimSpace(cmd.Text) == "" {
 			return errors.New("comment text is empty")
 		}
-		defaultEntity, c, err := browseTarget(cmd, stderr, env)
-		if err != nil {
-			return err
+		checkLocal = func(data *config.Data) error {
+			if err := requireWritable(data, "post a comment"); err != nil {
+				return err
+			}
+			if strings.TrimSpace(cmd.Text) == "" {
+				return errors.New("comment text is empty")
+			}
+			return nil
 		}
-		entity, eid, err := parseRemoteTarget(cmd.Doc, cmd.Entity, defaultEntity, c)
-		if err != nil {
-			return err
-		}
-		if cmd.Name == "comments" {
-			return sync.ShowComments(ctx, c, entity, eid, stdout)
-		}
-		return sync.PostComment(ctx, c, entity, eid, cmd.Text, stdout)
 	}
-	data, doc, c, err := docTarget(cmd.Doc, cmd.Profile, cmd.Entity, stderr, env, nil)
+	entity, eid, c, err := entityTargetWith(cmd.Doc, remote, cmd, checkLocal, stderr, env)
 	if err != nil {
 		return err
 	}
-	if cmd.Name == "comment" {
-		if err := requireWritable(data, "post a comment"); err != nil {
-			return err
-		}
-		if strings.TrimSpace(cmd.Text) == "" {
-			return errors.New("comment text is empty")
-		}
-	}
-	if !doc.HasID {
-		return errors.New("id is required")
-	}
 	if cmd.Name == "comments" {
-		return sync.ShowComments(ctx, c, doc.Entity, doc.ID, stdout)
+		return sync.ShowComments(ctx, c, entity, eid, stdout)
 	}
-	return sync.PostComment(ctx, c, doc.Entity, doc.ID, cmd.Text, stdout)
+	return sync.PostComment(ctx, c, entity, eid, cmd.Text, stdout)
 }
 
 func discoverDocuments(root string) ([]string, int) {

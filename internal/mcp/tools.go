@@ -97,19 +97,15 @@ func truthy(row map[string]any, key string) bool {
 }
 
 func rowTags(row map[string]any) []string {
-	var out []string
-	if decoded, ok := row["tags_decoded"].([]any); ok && len(decoded) > 0 {
-		for _, item := range decoded {
-			if m, ok := item.(map[string]any); ok {
-				if t := oneLine(field(m, "tag")); t != "" {
-					out = append(out, t)
-				}
-			}
-		}
-		return out
+	raw := elsync.TagList(row)
+	if len(raw) == 0 {
+		return nil
 	}
-	for _, part := range strings.FieldsFunc(field(row, "tags"), func(r rune) bool { return r == '|' || r == ',' }) {
-		if t := oneLine(part); t != "" {
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, tag := range raw {
+		if t := oneLine(tag); t != "" && !seen[t] {
+			seen[t] = true
 			out = append(out, t)
 		}
 	}

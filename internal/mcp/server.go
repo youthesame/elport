@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -16,7 +15,6 @@ import (
 
 	"github.com/youthesame/elport/internal/client"
 	"github.com/youthesame/elport/internal/config"
-	"github.com/youthesame/elport/internal/frontmatter"
 	"github.com/youthesame/elport/internal/sync"
 )
 
@@ -150,32 +148,7 @@ func (r *entityRef) UnmarshalJSON(b []byte) error {
 }
 
 func (s *session) target(ref entityRef, entity string) (string, int, error) {
-	if entity != "" && entity != "experiments" && entity != "items" {
-		return "", 0, errors.New("entity must be one of: experiments, items")
-	}
-	raw := string(ref)
-	if strings.Contains(raw, "://") {
-		urlEntity, eid, err := sync.ParseEntityURL(raw, s.client.Root())
-		if err != nil {
-			return "", 0, err
-		}
-		if entity != "" && entity != urlEntity {
-			return "", 0, fmt.Errorf("entity mismatch between URL (%s) and entity (%s)", urlEntity, entity)
-		}
-		return urlEntity, eid, nil
-	}
-	num, err := strconv.Atoi(raw)
-	if err != nil {
-		return "", 0, errors.New("id must be a positive Entity ID or an Entity URL")
-	}
-	eid, err := frontmatter.ValidateID(num)
-	if err != nil {
-		return "", 0, err
-	}
-	if entity == "" {
-		entity = "experiments"
-	}
-	return entity, eid, nil
+	return sync.ResolveRemoteTarget(string(ref), entity, "experiments", s.client.Root())
 }
 
 func (s *session) remote(entity string, eid int) *sync.Remote {

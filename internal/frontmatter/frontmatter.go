@@ -644,23 +644,24 @@ func Parse(text string) (Meta, string, error) {
 	return meta, body, nil
 }
 
+func hasDocumentIdentity(meta Meta) bool {
+	if !meta.Has("id") {
+		return false
+	}
+	profile, ok := meta.Values["profile"].(string)
+	return ok && profile != ""
+}
+
 func TextMeta(text string) (Meta, bool) {
 	normalized := strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
 	meta, _, err := Parse(normalized)
-	if err != nil {
-		return NewMeta(), false
-	}
-	if !meta.Has("id") {
-		return NewMeta(), false
-	}
-	profile, ok := meta.Values["profile"].(string)
-	if !ok || profile == "" {
+	if err != nil || !hasDocumentIdentity(meta) {
 		return NewMeta(), false
 	}
 	return meta, true
 }
 
-func DocumentMeta(path string) (Meta, bool) {
+func ReadFileMeta(path string) (Meta, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return NewMeta(), false
@@ -678,7 +679,20 @@ func DocumentMeta(path string) (Meta, bool) {
 	if err != nil || !utf8.Valid(raw) {
 		return NewMeta(), false
 	}
-	return TextMeta(string(raw))
+	normalized := strings.ReplaceAll(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\r", "\n")
+	meta, _, err := Parse(normalized)
+	if err != nil || meta.Len() == 0 {
+		return NewMeta(), false
+	}
+	return meta, true
+}
+
+func DocumentMeta(path string) (Meta, bool) {
+	meta, ok := ReadFileMeta(path)
+	if !ok || !hasDocumentIdentity(meta) {
+		return NewMeta(), false
+	}
+	return meta, true
 }
 
 func needsDoubleQuote(s string) bool {
