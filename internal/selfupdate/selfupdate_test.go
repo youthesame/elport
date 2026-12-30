@@ -4,12 +4,14 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -269,21 +271,99 @@ func TestExtractBinary(t *testing.T) {
 	}
 }
 
+func writeRepeated(w io.Writer, b byte, total int64) error {
+	chunk := bytes.Repeat([]byte{b}, 64<<10)
+	for rem := total; rem > 0; {
+		n := min(rem, int64(len(chunk)))
+		if _, err := w.Write(chunk[:n]); err != nil {
+			return err
+		}
+		rem -= n
+	}
+	return nil
+}
+
+func makeFastTarGz(t *testing.T, entries ...struct {
+	name string
+	fill byte
+	size int64
+}) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(gz)
+	for _, e := range entries {
+		if err := tw.WriteHeader(&tar.Header{Name: e.name, Mode: 0o755, Size: e.size, Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeRepeated(tw, e.fill, e.size); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(tw.Close(), gz.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func makeFastZip(t *testing.T, name string, fill byte, size int64) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
+		return flate.NewWriter(out, flate.BestSpeed)
+	})
+	hdr := &zip.FileHeader{Name: name, Method: zip.Deflate}
+	hdr.SetMode(0o755)
+	w, err := zw.CreateHeader(hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRepeated(w, fill, size); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
 func TestExtractBinarySizeCaps(t *testing.T) {
 	if testing.Short() {
 		t.Skip("allocates large archives")
 	}
-	big := strings.Repeat("x", maxBinaryBytes+1)
-	if _, err := extractBinary(makeZip(t, entry{name: "elport.exe", body: big}), true, "elport.exe"); err == nil || !strings.Contains(err.Error(), "exceeds") {
-		t.Fatalf("zip cap err = %v", err)
+	type sized struct {
+		name string
+		fill byte
+		size int64
 	}
-	if _, err := extractBinary(makeTarGz(t, entry{name: "elport", body: big}), false, "elport"); err == nil || !strings.Contains(err.Error(), "exceeds") {
-		t.Fatalf("tar binary cap err = %v", err)
-	}
-	padding := strings.Repeat("y", maxDecompressedSize)
-	if _, err := extractBinary(makeTarGz(t, entry{name: "README.md", body: padding}, entry{name: "elport", body: "x"}), false, "elport"); err == nil || !errors.Is(err, errTooLarge) {
-		t.Fatalf("tar stream cap err = %v", err)
-	}
+	t.Run("zip binary cap", func(t *testing.T) {
+		t.Parallel()
+		archive := makeFastZip(t, "elport.exe", 'x', maxBinaryBytes+1)
+		if _, err := extractBinary(archive, true, "elport.exe"); err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("zip cap err = %v", err)
+		}
+	})
+	t.Run("tar binary cap", func(t *testing.T) {
+		t.Parallel()
+		archive := makeFastTarGz(t, sized{name: "elport", fill: 'x', size: maxBinaryBytes + 1})
+		if _, err := extractBinary(archive, false, "elport"); err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("tar binary cap err = %v", err)
+		}
+	})
+	t.Run("tar stream cap", func(t *testing.T) {
+		t.Parallel()
+		archive := makeFastTarGz(t,
+			sized{name: "README.md", fill: 'y', size: maxDecompressedSize},
+			sized{name: "elport", fill: 'x', size: 1},
+		)
+		if _, err := extractBinary(archive, false, "elport"); err == nil || !errors.Is(err, errTooLarge) {
+			t.Fatalf("tar stream cap err = %v", err)
+		}
+	})
 }
 
 func TestPlatformAsset(t *testing.T) {
