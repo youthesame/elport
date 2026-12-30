@@ -98,34 +98,6 @@ func (r *Remote) Patch(ctx context.Context, payload map[string]any) (map[string]
 	return r.API.Patch(ctx, r.Entity, r.ID, payload)
 }
 
-func SaveState(baseURL, entity string, eid int, docPath string, data map[string]any) error {
-	out := make(map[string]any, len(data)+4)
-	for k, v := range data {
-		out[k] = v
-	}
-	out["base_url"] = strings.TrimRight(baseURL, "/")
-	out["entity"] = entity
-	out["id"] = eid
-	if docPath != "" {
-		out["path"] = transclude.ResolveNonStrict(docPath)
-	}
-	return state.Save(baseURL, entity, strconv.Itoa(eid), out)
-}
-
-func MarkCreated(baseURL, entity string, eid int, docPath string, contentType int) error {
-	if contentType != 1 && contentType != 2 {
-		contentType = 1
-	}
-	return SaveState(baseURL, entity, eid, docPath, map[string]any{
-		"remote_base":    "",
-		"local_base":     "",
-		"meta_base":      map[string]any{},
-		"content_type":   contentType,
-		"pending_create": true,
-		"body_sent":      false,
-	})
-}
-
 func uploadFromMap(m map[string]any) transclude.Upload {
 	id, _ := intField(m, "id")
 	storage, ok := intField(m, "storage")
@@ -482,37 +454,6 @@ func CheckTrackedPath(baseURL, docPath, docEntity string) error {
 	return fmt.Errorf("%s has no id in front matter, but this path is already tracked by an existing base (was id overwritten by an editor?); verify the target entity and restore 'id:' in front matter, or delete the base to start over: %s", name, strings.Join(tracked, ", "))
 }
 
-func CheckWorkingCopy(saved map[string]any, docPath, entity string, eid int) error {
-	recorded := strField(saved, "path")
-	if recorded == "" {
-		return nil
-	}
-	if matchesRecordedPath(recorded, transclude.ResolveNonStrict(docPath)) {
-		return nil
-	}
-	raw, err := os.ReadFile(recorded)
-	if err != nil || !utf8.Valid(raw) {
-		return nil
-	}
-	normalized := strings.ReplaceAll(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\r", "\n")
-	meta, _, err := frontmatter.Parse(normalized)
-	if err != nil || !meta.Has("id") {
-		return nil
-	}
-	otherID, err := frontmatter.ValidateID(meta.Values["id"])
-	if err != nil {
-		return nil
-	}
-	otherEntity := entity
-	if e, ok := meta.Values["entity"].(string); ok && e != "" {
-		otherEntity = e
-	}
-	if otherID == eid && otherEntity == entity {
-		return fmt.Errorf("%s/%d is tracked at %s; work there, or delete one of the copies", entity, eid, recorded)
-	}
-	return nil
-}
-
 func IsHTML(remoteDoc map[string]any) bool {
 	ct, ok := intField(remoteDoc, "content_type")
 	return ok && ct == 1
@@ -641,29 +582,6 @@ func SameMeta(local, base any) bool {
 	return fmt.Sprint(local) == fmt.Sprint(base)
 }
 
-func EditedMeta(meta frontmatter.Meta, saved map[string]any) map[string]any {
-	rawBase, ok := saved["meta_base"]
-	if !ok || rawBase == nil {
-		out := make(map[string]any, len(meta.Values))
-		for k, v := range meta.Values {
-			out[k] = v
-		}
-		return out
-	}
-	base, _ := rawBase.(map[string]any)
-	syncedSet := map[string]bool{}
-	for _, k := range SyncedMetaKeys {
-		syncedSet[k] = true
-	}
-	out := map[string]any{}
-	for k, v := range meta.Values {
-		if !syncedSet[k] || !SameMeta(v, base[k]) {
-			out[k] = v
-		}
-	}
-	return out
-}
-
 type PermissionChange struct {
 	Field   string
 	Keyword string
@@ -697,46 +615,4 @@ func PermissionChanges(meta map[string]any, remoteDoc, identity map[string]any, 
 		})
 	}
 	return changes
-}
-
-func savedStringList(saved map[string]any, key string) []string {
-	if saved == nil {
-		return nil
-	}
-	raw, ok := saved[key].([]any)
-	if !ok {
-		return nil
-	}
-	out := make([]string, 0, len(raw))
-	for _, item := range raw {
-		if s, ok := item.(string); ok {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-func savedDocLinks(saved map[string]any) map[string]map[string]string {
-	if saved == nil {
-		return nil
-	}
-	raw, ok := saved["doc_links"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	out := make(map[string]map[string]string, len(raw))
-	for sent, val := range raw {
-		fm, ok := val.(map[string]any)
-		if !ok {
-			continue
-		}
-		inner := make(map[string]string, len(fm))
-		for fam, dst := range fm {
-			if s, ok := dst.(string); ok {
-				inner[fam] = s
-			}
-		}
-		out[sent] = inner
-	}
-	return out
 }

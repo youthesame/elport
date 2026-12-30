@@ -319,107 +319,71 @@ func isTeamAdminFor(identity map[string]any, teamVal any) bool {
 	return false
 }
 
-func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts PushOptions, stdout, stderr io.Writer) (string, error) {
-	doc, err := ReadDocument(docPath, cfg)
-	if err != nil {
-		return "", err
-	}
-	return PushDocument(ctx, doc, api, cfg, opts, stdout, stderr)
+type pushMetadata struct {
+	edited      map[string]any
+	remoteDoc   map[string]any
+	remoteMeta  map[string]any
+	categoryID  int
+	hasCategory bool
+	statusID    int
+	hasStatus   bool
+	permChanges []PermissionChange
 }
 
-func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data, opts PushOptions, stdout, stderr io.Writer) (string, error) {
-	docPath := doc.Path
-	docFormat := DocFormat(doc.Meta)
-	if !opts.Force {
-		if checkUnresolvedMergeMarkers(string(doc.Body)) {
-			return "", fmt.Errorf("unresolved merge markers in %s; resolve them or use --force", docPath)
-		}
-		if strings.TrimSpace(string(doc.Body)) == "" {
-			return "", errors.New("refusing to push an empty body; use --force to overwrite with an empty body")
-		}
-	}
+type pushRun struct {
+	api             API
+	doc             *Document
+	meta            frontmatter.Meta
+	metaBase        map[string]any
+	remote          *Remote
+	remoteDoc       map[string]any
+	remoteBody      RemoteBody
+	curCT           int
+	targetCT        int
+	initialCT       int
+	saved           *savedState
+	pm              *pushMetadata
+	up              *uploadPlan
+	uploads         []transclude.Upload
+	uploadsLoaded   bool
+	linkURLs        map[string]string
+	linkTargets     []docLinkTarget
+	cfg             *config.Data
+	opts            PushOptions
+	baseURL         string
+	resolvedProfile string
+	stdout          io.Writer
+	stderr          io.Writer
+	isNew           bool
+	pendingCreate   bool
+	adopted         bool
+	remoteUnchanged bool
+	modeSwitching   bool
+}
 
-	meta := doc.Meta.Clone()
-	for _, key := range []string{"entity", "category", "status"} {
-		if v, exists := meta.Values[key]; exists && v != nil {
-			meta.Set(key, fmt.Sprint(v))
-		}
-	}
-	if meta.Has("tags") {
-		meta.Set("tags", metaTags(meta))
-	}
-	metaBase := syncedMeta(meta)
-	resolvedProfile, baseURL, _, err := config.BaseTarget(cfg, opts.Profile, metaProfile(meta))
-	if err != nil {
-		return "", err
-	}
-
-	var remote *Remote
-	var saved map[string]any
-	var unlockState func()
-	if doc.HasID {
-		var lerr error
-		unlockState, lerr = state.Lock(baseURL, doc.Entity, strconv.Itoa(doc.ID))
-		if lerr != nil {
-			return "", lerr
-		}
-		defer func() {
-			if unlockState != nil {
-				unlockState()
-			}
-		}()
-		if !opts.DryRun && doc.raw != nil {
-			if err := verifyDocUnchanged(docPath, doc.raw, "push"); err != nil {
-				return "", err
-			}
-		}
-		remote = &Remote{API: api, Entity: doc.Entity, ID: doc.ID, BaseURL: baseURL}
-		saved, err = state.Load(baseURL, doc.Entity, strconv.Itoa(doc.ID))
+func (p *pushRun) ensureUploads(ctx context.Context) ([]transclude.Upload, error) {
+	if !p.uploadsLoaded && p.remote != nil {
+		uploads, err := p.remote.Uploads(ctx, p.remoteDoc)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		if err := CheckWorkingCopy(saved, docPath, doc.Entity, doc.ID); err != nil {
-			return "", err
-		}
-	} else if err := CheckTrackedPath(baseURL, docPath, doc.Entity); err != nil {
-		return "", err
+		p.uploads = uploads
+		p.uploadsLoaded = true
 	}
+	return p.uploads, nil
+}
 
-	edited := EditedMeta(meta, saved)
-	remoteDoc := map[string]any{}
-	if remote != nil {
-		remoteDoc, err = remote.Get(ctx)
-		if err != nil {
-			return "", err
-		}
-	}
-	if truthyField(remoteDoc, "locked") {
-		return "", fmt.Errorf("%s/%d is locked; unlock it in the Web UI to push (--force does not override a lock)", doc.Entity, doc.ID)
-	}
-
-	curCT := 0
-	if remote != nil {
-		curCT = remoteContentType(remoteDoc)
-	}
-	targetCT, err := ResolveEffectiveContentType(docFormat, doc.HasID, true, curCT, saved, doc.Entity, doc.ID)
-	if err != nil {
-		return "", err
-	}
-
-	ignore := ignoreLayers(cfg)
-	localPlan, err := planLocalForCT(string(doc.Body), filepath.Dir(docPath), ignore, metaAttachments(meta), targetCT, stderr)
-	if err != nil {
-		return "", err
-	}
-
-	team := remoteDoc["team"]
+func (p *pushRun) resolveMetadata(ctx context.Context) error {
+	edited := editedMeta(p.meta, p.saved)
+	team := p.remoteDoc["team"]
 	teamMissing := team == nil || fmt.Sprint(team) == "" || fmt.Sprint(team) == "0"
 	identity := map[string]any{}
+	var err error
 	if (teamMissing && (edited["category"] != nil || edited["status"] != nil)) ||
 		edited["read"] != nil || edited["write"] != nil {
-		identity, err = api.Me(ctx)
+		identity, err = p.api.Me(ctx)
 		if err != nil {
-			return "", err
+			return err
 		}
 	}
 	if teamMissing {
@@ -429,13 +393,13 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 	var categoryID int
 	hasCategory := false
 	if rawCat, ok := edited["category"]; ok && rawCat != nil {
-		entries, err := api.Categories(ctx, team, doc.Entity)
+		entries, err := p.api.Categories(ctx, team, p.doc.Entity)
 		if err != nil {
-			return "", err
+			return err
 		}
 		categoryID, err = resolveCatalogID(entries, rawCat, "category")
 		if err != nil {
-			return "", err
+			return err
 		}
 		hasCategory = true
 	}
@@ -443,551 +407,321 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 	var statusID int
 	hasStatus := false
 	if rawStat, ok := edited["status"]; ok && rawStat != nil {
-		entries, err := api.Statuses(ctx, team, doc.Entity)
+		entries, err := p.api.Statuses(ctx, team, p.doc.Entity)
 		if err != nil {
-			return "", err
+			return err
 		}
 		statusID, err = resolveCatalogID(entries, rawStat, "status")
 		if err != nil {
-			return "", err
+			return err
 		}
 		hasStatus = true
 	}
 
-	permChanges := PermissionChanges(edited, remoteDoc, identity, doc.HasID)
-	isOwner := sameIdentityVal(remoteDoc["userid"], identity["userid"])
-	isTeamAdmin := isTeamAdminFor(identity, remoteDoc["team"])
+	permChanges := PermissionChanges(edited, p.remoteDoc, identity, p.doc.HasID)
+	isOwner := sameIdentityVal(p.remoteDoc["userid"], identity["userid"])
+	isTeamAdmin := isTeamAdminFor(identity, p.remoteDoc["team"])
 	for _, ch := range permChanges {
-		if ch.Target != ch.Current && (truthyField(remoteDoc, "can"+ch.Field+"_is_immutable") || truthyField(remoteDoc, "can"+ch.Field+"_base_is_immutable")) {
-			return "", fmt.Errorf("%s permission is locked on this entity (admin-set); remove '%s:' or ask an admin", ch.Field, ch.Field)
+		if ch.Target != ch.Current && (truthyField(p.remoteDoc, "can"+ch.Field+"_is_immutable") || truthyField(p.remoteDoc, "can"+ch.Field+"_base_is_immutable")) {
+			return fmt.Errorf("%s permission is locked on this entity (admin-set); remove '%s:' or ask an admin", ch.Field, ch.Field)
 		}
-		if ch.Target == frontmatter.PermissionLevels["owner"] && ch.Target < ch.Current && doc.HasID && !isOwner {
-			return "", fmt.Errorf("%s: owner would revoke your own access (you are not the entity owner); use 'team' or ask the owner", ch.Field)
+		if ch.Target == frontmatter.PermissionLevels["owner"] && ch.Target < ch.Current && p.doc.HasID && !isOwner {
+			return fmt.Errorf("%s: owner would revoke your own access (you are not the entity owner); use 'team' or ask the owner", ch.Field)
 		}
-		if ch.Target == frontmatter.PermissionLevels["owner+admin"] && ch.Target < ch.Current && doc.HasID && !(isOwner || isTeamAdmin) {
-			return "", fmt.Errorf("%s: owner+admin would revoke your own access (you are not an owner or admin of this team); use 'team' or ask an admin", ch.Field)
+		if ch.Target == frontmatter.PermissionLevels["owner+admin"] && ch.Target < ch.Current && p.doc.HasID && !(isOwner || isTeamAdmin) {
+			return fmt.Errorf("%s: owner+admin would revoke your own access (you are not an owner or admin of this team); use 'team' or ask an admin", ch.Field)
 		}
 	}
 
-	remoteBody := RemoteBody(strField(remoteDoc, "body"))
-	savedRemoteBase := RemoteBody(strField(saved, "remote_base"))
-	hasBase := HasBase(saved)
-	resuming := false
-	if hasBase && truthyField(saved, "pending_create") && truthyField(saved, "body_sent") && !hasKey(saved, "pending_remote") && hasKey(saved, "pending_body") {
-		pendingCT, ok := intField(saved, "pending_body_ct")
-		if !ok || (pendingCT != 1 && pendingCT != 2) {
-			pendingCT = savedBaseContentType(saved)
-		}
-		resuming = remoteMatchesBase(remoteBody, RemoteBody(strField(saved, "pending_body")), curCT, pendingCT, baseURL)
+	p.pm = &pushMetadata{
+		edited:      edited,
+		remoteDoc:   p.remoteDoc,
+		remoteMeta:  remoteMeta(p.remoteDoc),
+		categoryID:  categoryID,
+		hasCategory: hasCategory,
+		statusID:    statusID,
+		hasStatus:   hasStatus,
+		permChanges: permChanges,
 	}
-	remoteUnchanged := hasBase && remoteMatchesBase(remoteBody, savedRemoteBase, curCT, savedBaseContentType(saved), baseURL)
+	return nil
+}
 
-	var uploads []transclude.Upload
-	uploadsLoaded := false
-	ensureUploads := func() error {
-		if uploadsLoaded || remote == nil {
-			return nil
-		}
-		var uerr error
-		uploads, uerr = remote.Uploads(ctx, remoteDoc)
-		if uerr != nil {
-			return uerr
-		}
-		uploadsLoaded = true
-		return nil
+func (m *pushMetadata) matchesRemote() bool {
+	resolved := map[string]any{}
+	if m.hasCategory {
+		resolved["category"] = m.categoryID
 	}
-
-	rm := remoteMeta(remoteDoc)
-	resolvedCatalogs := map[string]any{}
-	if hasCategory {
-		resolvedCatalogs["category"] = categoryID
+	if m.hasStatus {
+		resolved["status"] = m.statusID
 	}
-	if hasStatus {
-		resolvedCatalogs["status"] = statusID
+	if len(diffMetaKeys(m.edited, resolved, m.remoteDoc, m.remoteMeta, true)) > 0 {
+		return false
 	}
-	metaMatchesRemote := len(diffMetaKeys(edited, resolvedCatalogs, remoteDoc, rm, true)) == 0
-	for _, ch := range permChanges {
+	for _, ch := range m.permChanges {
 		if ch.Target != ch.Current {
-			metaMatchesRemote = false
-			break
+			return false
 		}
 	}
+	return true
+}
 
-	adopted := false
-	if doc.HasID && !hasBase {
-		if err := ensureUploads(); err != nil {
-			return "", err
-		}
-		if metaMatchesRemote && tryAdoptNoBase(doc, targetCT, curCT, remoteDoc, saved, uploads, cfg, baseURL, opts.WorkDir) != nil {
-			adopted = true
-		} else if !opts.Force {
-			return "", errors.New("base unavailable on this machine; run elport pull first. --force overwrites the remote without comparing")
-		}
-	}
-	if remote != nil && hasBase && !resuming && !remoteUnchanged && !opts.Force {
-		msg := "remote changed (edited in the Web UI?); run elport pull, then elport merge. --force discards the remote edit"
-		if opts.DryRun {
-			return "", errors.New(msg)
-		}
-		if err := ensureUploads(); err != nil {
-			return "", err
-		}
-		return "", raiseConflict(ctx, docPath, remoteBody, curCT, saved, uploads, remote, cfg, msg, stderr)
-	}
-	if opts.Force && remote != nil && hasBase && !resuming && !remoteUnchanged && !opts.DryRun && stderr != nil {
-		_, _ = fmt.Fprintln(stderr, "warning: --force is discarding a remote change (the Web-side edit will be lost)")
-	}
-	if resuming && !opts.DryRun && remoteBody != "" && stderr != nil {
-		_, _ = fmt.Fprintln(stderr, "warning: resuming an interrupted creation; the remote body is being overwritten")
-	}
-
-	modeSwitching := doc.HasID && docFormat != "" && targetCT != curCT && strings.TrimSpace(string(remoteBody)) != ""
-	if !opts.DryRun {
-		if modeSwitching {
-			detail := fmt.Sprintf("%s → %s", contentTypeName(curCT), contentTypeName(targetCT))
-			question := fmt.Sprintf("switch %s/%d from %s to %s?", doc.Entity, doc.ID, contentTypeName(curCT), contentTypeName(targetCT))
-			if err := confirmPrompt(ctx, "format switch", detail, question, opts); err != nil {
-				return "", err
-			}
-		}
-		if err := confirmPermissionWidening(ctx, permChanges, opts); err != nil {
-			return "", err
-		}
-		if doc.HasID {
-			warnPermissionNarrowing(docPath, permChanges, remoteDoc, stderr)
-		}
-	}
-
-	up, err := approveLocalUploads(localPlan, filepath.Dir(docPath), remote != nil, remoteDoc, saved, remoteBody, curCT, baseURL, stderr)
-	if err != nil {
-		return "", err
-	}
-	approved := up.approved
-	linkURLs, linkTargets, err := resolveDocumentLinks(approved.Refs, opts.WorkDir, stderr)
-	if err != nil {
-		return "", err
-	}
-
-	if remote != nil && (len(approved.Files) > 0 || strings.Contains(string(remoteBody), "app/download.php?")) {
-		if err := ensureUploads(); err != nil {
-			return "", err
-		}
-	}
-	up.matchUploads(uploads)
-	reused := up.reused
-	newUploads := up.newUploads
-
-	if opts.DryRun {
-		parts := make([]string, 0, 1+len(approved.Files))
-		parts = append(parts, "Upload plan:")
-		for _, ap := range approved.Files {
-			parts = append(parts, filepath.Base(ap.Path()))
-		}
-		_, _ = fmt.Fprintln(stdout, strings.Join(parts, "\n  "))
-		if modeSwitching {
-			_, _ = fmt.Fprintf(stdout, "format: %s → %s\n", contentTypeName(curCT), contentTypeName(targetCT))
-		}
-		if len(permChanges) > 0 {
-			planned := make([]string, len(permChanges))
-			for i, ch := range permChanges {
-				planned[i] = fmt.Sprintf("%s→%s", ch.Field, ch.Keyword)
-			}
-			_, _ = fmt.Fprintf(stdout, "permissions: %s\n", strings.Join(planned, ", "))
-		}
-		if title := strField(edited, "title"); title != "" {
-			_, _ = fmt.Fprintf(stdout, "title: %s\n", title)
-		}
-		if date := strField(edited, "date"); date != "" && (!doc.HasID || !metaFieldMatchesRemote("date", date, nil, remoteDoc, rm)) {
-			_, _ = fmt.Fprintf(stdout, "date: %s\n", date)
-		}
-		if hasCategory {
-			_, _ = fmt.Fprintf(stdout, "category: %d\n", categoryID)
-		}
-		if rawStat, ok := edited["status"]; ok && rawStat != nil {
-			_, _ = fmt.Fprintf(stdout, "status: %v\n", rawStat)
-		}
-		if newTags := newMetaTags(meta, remoteDoc); len(newTags) > 0 {
-			_, _ = fmt.Fprintf(stdout, "tags +: %s\n", strings.Join(newTags, ", "))
-		}
-		for _, ref := range approved.Refs {
-			if ref.File == "" {
-				continue
-			}
-			var target string
-			if u, ok := reused[ref.File]; ok {
-				target = transclude.DownloadURL(baseURL, u)
-			} else {
-				target = "UPLOAD_PENDING:" + filepath.Base(ref.File)
-			}
-			target += ref.Fragment
-			_, _ = fmt.Fprintf(stdout, "%s -> %s\n", ref.Path, target)
-		}
-		for _, ref := range approved.Refs {
-			if ref.Doc != "" {
-				_, _ = fmt.Fprintf(stdout, "%s -> %s%s\n", ref.Path, linkURLs[ref.Doc], ref.Fragment)
-			}
-		}
-		if targetCT != 1 {
-			WarnRawHTMLOnV6(ctx, api, string(doc.Body), stderr)
-		}
-		return "dry run", nil
-	}
-
-	if err := confirmLargeUploads(ctx, newUploads, opts); err != nil {
-		return "", err
-	}
-
-	pendingCreate := saved != nil && truthyField(saved, "pending_create")
-	eid := doc.ID
-	isNew := !doc.HasID
-	if isNew {
-		title := strField(meta.Values, "title")
-		if title == "" {
-			title = PathStem(filepath.Base(docPath))
-		}
-		created, err := api.Create(ctx, doc.Entity, title, targetCT)
-		if err != nil {
-			return "", err
-		}
-		eid, err = frontmatter.ParseServerID(created["id"])
-		if err != nil {
-			return "", err
-		}
-		unlockNew, lerr := state.Lock(baseURL, doc.Entity, strconv.Itoa(eid))
-		if lerr != nil {
-			return "", lerr
-		}
-		defer unlockNew()
-		if err := MarkCreated(baseURL, doc.Entity, eid, docPath, targetCT); err != nil {
-			return "", fmt.Errorf("created %s/%d, but failed to save local state: %w", doc.Entity, eid, err)
-		}
-		meta.Set("id", eid)
-		meta.Set("entity", doc.Entity)
-		meta.Set("profile", resolvedProfile)
-		if verifyDocUnchanged(docPath, doc.raw, "push") != nil {
-			return "", fmt.Errorf("created %s/%d, but %s changed during push, so the id was not written to it", doc.Entity, eid, filepath.Base(docPath))
-		}
-		if err := AtomicWriteDoc(docPath, frontmatter.Render(meta, doc.rawBody)); err != nil {
-			return "", fmt.Errorf("created %s/%d, but failed to write %s: %w", doc.Entity, eid, filepath.Base(docPath), err)
-		}
-		doc.ID = eid
-		doc.HasID = true
-		pendingCreate = true
-		remote = &Remote{API: api, Entity: doc.Entity, ID: eid, BaseURL: baseURL}
-	} else {
-		remote = &Remote{API: api, Entity: doc.Entity, ID: eid, BaseURL: baseURL}
-	}
-
+func (m *pushMetadata) narrowingPayload() map[string]any {
 	narrowing := map[string]any{}
-	for _, ch := range permChanges {
+	for _, ch := range m.permChanges {
 		if ch.Target < ch.Current {
 			narrowing["can"+ch.Field+"_base"] = ch.Target
 		}
 	}
-	checkPreWrite := func(doneUploads []plan.ApprovedUploadPath, didNarrow bool) error {
-		initialCT := curCT
-		if isNew {
-			initialCT = targetCT
-		}
-		latest, err := remote.Get(ctx)
-		if err != nil {
-			return err
-		}
-		detail := htmlPushFailureDetail(doneUploads, didNarrow)
-		if truthyField(latest, "locked") {
-			return fmt.Errorf("%s/%d is locked; unlock it in the Web UI to push (--force does not override a lock)%s", doc.Entity, eid, detail)
-		}
-		latestBody := RemoteBody(strField(latest, "body"))
-		latestCT := remoteContentType(latest)
-		if latestCT != initialCT {
-			return fmt.Errorf("remote mode changed before body update%s", detail)
-		}
-		if latestBody != remoteBody {
-			if hasBase {
-				latestUploads, err := remote.Uploads(ctx, latest)
-				if err != nil {
-					return err
-				}
-				return raiseConflict(ctx, docPath, latestBody, latestCT, saved, latestUploads, remote, cfg, "remote changed before body update; body was not updated"+detail, stderr)
-			}
-			return fmt.Errorf("remote changed before body update%s", detail)
-		}
-		return nil
-	}
-	narrowedEarly := false
-	if len(narrowing) > 0 && len(newUploads) > 0 {
-		if err := checkPreWrite(nil, false); err != nil {
-			return "", err
-		}
-		if _, err := remote.Patch(ctx, narrowing); err != nil {
-			return "", err
-		}
-		narrowedEarly = true
-	}
+	return narrowing
+}
 
-	rawUploaded := make(map[string]map[string]any, len(newUploads))
-	for _, ap := range newUploads {
-		u, err := remote.Upload(ctx, ap)
-		if err != nil {
-			return "", err
-		}
-		rawUploaded[ap.Path()] = u
-	}
-	uploaded, err := completeUploads(ctx, remote, rawUploaded)
-	if err != nil {
-		return "", err
-	}
-
-	urls := make(map[string]string, len(approved.Files)+len(linkURLs))
-	for _, ap := range approved.Files {
-		u, ok := reused[ap.Path()]
-		if !ok {
-			u = uploaded[ap.Path()]
-		}
-		urls[ap.Path()] = transclude.DownloadURL(remote.BaseURL, u)
-	}
-	for k, v := range linkURLs {
-		urls[k] = v
-	}
-	docLinks := writtenLinks(approved.Refs, string(doc.Body), urls)
-
-	outgoing := transclude.ReplaceSpans(string(doc.Body), approved.Refs, urls)
-	sent := outgoing
-	if targetCT == 1 {
-		sent, err = render.MarkdownToHTML(outgoing)
-		if err != nil {
-			return "", err
-		}
-	}
+func (m *pushMetadata) patchPayload(sent string, targetCT int) map[string]any {
 	payload := map[string]any{
 		"body":         sent,
 		"content_type": targetCT,
 	}
-	if title := strField(edited, "title"); title != "" {
+	if title := strField(m.edited, "title"); title != "" {
 		payload["title"] = title
 	}
-	if date := strField(edited, "date"); date != "" {
+	if date := strField(m.edited, "date"); date != "" {
 		payload["date"] = date
 	}
-	if hasCategory {
-		payload["category"] = categoryID
+	if m.hasCategory {
+		payload["category"] = m.categoryID
 	}
-	if hasStatus {
-		payload["status"] = statusID
+	if m.hasStatus {
+		payload["status"] = m.statusID
 	}
-	for _, ch := range permChanges {
+	for _, ch := range m.permChanges {
 		if ch.Target != ch.Current {
 			payload["can"+ch.Field+"_base"] = ch.Target
 		}
 	}
+	return payload
+}
 
-	payloadMatchesRemote := true
+func (m *pushMetadata) payloadMatchesRemote(payload map[string]any) bool {
 	for k, v := range payload {
 		if k == "body" {
 			continue
 		}
-		if !metaFieldMatchesRemote(k, edited[k], v, remoteDoc, rm) {
-			payloadMatchesRemote = false
-			break
+		if !metaFieldMatchesRemote(k, m.edited[k], v, m.remoteDoc, m.remoteMeta) {
+			return false
 		}
 	}
-	selectedURLs := selectedAttachmentURLs(approved, urls)
-	attachmentsMatch := targetCT != 1 || slices.Equal(selectedURLs, savedStringList(saved, "attachment_urls"))
-	unchanged := (adopted && len(newUploads) == 0 && payloadMatchesRemote) ||
-		(hasBase &&
-			!pendingCreate &&
-			savedBaseContentType(saved) == targetCT &&
-			curCT == targetCT &&
-			doc.Body == LocalBody(strField(saved, "local_base")) &&
-			remoteUnchanged &&
-			docLinksEqual(docLinks, savedDocLinks(saved)) &&
-			len(newUploads) == 0 &&
-			attachmentsMatch &&
-			len(transclude.UnmatchedDownloadURLs(string(remoteBody), uploads, baseURL)) == 0 &&
-			payloadMatchesRemote)
+	return true
+}
 
-	if !unchanged {
-		if err := checkPreWrite(newUploads, narrowedEarly); err != nil {
-			return "", err
-		}
+func (m *pushMetadata) dateDiffers(hasID bool) (string, bool) {
+	date := strField(m.edited, "date")
+	if date == "" {
+		return "", false
 	}
+	if !hasID || !metaFieldMatchesRemote("date", date, nil, m.remoteDoc, m.remoteMeta) {
+		return date, true
+	}
+	return "", false
+}
 
-	if pendingCreate && !unchanged {
-		provisional := map[string]any{
-			"remote_base":     "",
-			"local_base":      "",
-			"meta_base":       map[string]any{},
-			"content_type":    targetCT,
-			"pending_create":  true,
-			"body_sent":       true,
-			"pending_body":    sent,
-			"pending_body_ct": targetCT,
+func (p *pushRun) writeDryRun(ctx context.Context) {
+	parts := make([]string, 0, 1+len(p.up.approved.Files))
+	parts = append(parts, "Upload plan:")
+	for _, ap := range p.up.approved.Files {
+		parts = append(parts, filepath.Base(ap.Path()))
+	}
+	_, _ = fmt.Fprintln(p.stdout, strings.Join(parts, "\n  "))
+	if p.modeSwitching {
+		_, _ = fmt.Fprintf(p.stdout, "format: %s → %s\n", contentTypeName(p.curCT), contentTypeName(p.targetCT))
+	}
+	if len(p.pm.permChanges) > 0 {
+		planned := make([]string, len(p.pm.permChanges))
+		for i, ch := range p.pm.permChanges {
+			planned[i] = fmt.Sprintf("%s→%s", ch.Field, ch.Keyword)
 		}
-		if hasKey(saved, "pending_remote") {
-			provisional["pending_remote"] = strField(saved, "pending_remote")
-			provisional["pending_remote_ct"] = pendingRemoteContentType(saved)
-		}
-		if hasKey(saved, "pending_local") {
-			provisional["pending_local"] = strField(saved, "pending_local")
-		}
-		if hasKey(saved, "pending_outgoing") {
-			provisional["pending_outgoing"] = strField(saved, "pending_outgoing")
-		}
-		if rememberedPre := rememberRemotePathsForSources(saved, baseURL, up.extraRemotePaths, up.remoteSources...); len(rememberedPre) > 0 {
-			provisional["remote_paths"] = rememberedPre
-		}
-		if err := SaveState(baseURL, doc.Entity, eid, docPath, provisional); err != nil {
-			return "", err
-		}
+		_, _ = fmt.Fprintf(p.stdout, "permissions: %s\n", strings.Join(planned, ", "))
 	}
-
-	dateChanged := false
-	if date, ok := payload["date"].(string); ok && date != "" && !unchanged && (isNew || !metaFieldMatchesRemote("date", date, nil, remoteDoc, rm)) {
-		dateChanged = true
+	if title := strField(p.pm.edited, "title"); title != "" {
+		_, _ = fmt.Fprintf(p.stdout, "title: %s\n", title)
 	}
-
-	stored := remoteDoc
-	if !unchanged {
-		stored, err = remote.Patch(ctx, payload)
-		if err != nil {
-			return "", err
-		}
+	if date, ok := p.pm.dateDiffers(p.doc.HasID); ok {
+		_, _ = fmt.Fprintf(p.stdout, "date: %s\n", date)
 	}
-	if ct, ok := intField(stored, "content_type"); !ok || ct != targetCT {
-		if targetCT == 1 {
-			return "", errors.New("the server did not store this entity in html mode (content_type != 1)")
-		}
-		return "", errors.New("the server kept this entity out of markdown mode (eLabFTW 5.3.11 to 5.5.2 ignore content_type); upgrade eLabFTW")
+	if p.pm.hasCategory {
+		_, _ = fmt.Fprintf(p.stdout, "category: %d\n", p.pm.categoryID)
 	}
-	storedBody, hasStoredBody := ExtractPatchBody(stored)
-	if !unchanged && !hasStoredBody {
-		return "", errors.New("server PATCH response did not include a valid body field")
+	if rawStat, ok := p.pm.edited["status"]; ok && rawStat != nil {
+		_, _ = fmt.Fprintf(p.stdout, "status: %v\n", rawStat)
 	}
-	if unchanged && !hasStoredBody {
-		storedBody = strField(stored, "body")
+	if newTags := newMetaTags(p.meta, p.pm.remoteDoc); len(newTags) > 0 {
+		_, _ = fmt.Fprintf(p.stdout, "tags +: %s\n", strings.Join(newTags, ", "))
 	}
-
-	if !unchanged && targetCT == 1 && stderr != nil && !render.EquivHTML(sent, storedBody, baseURL) {
-		_, _ = fmt.Fprintln(stderr, "warning: server modified or stripped unsupported HTML attributes/styles/classes on save; stored body saved as base")
-	}
-
-	registered := savedLinks(saved)
-	record := map[string]any{
-		"remote_base":   storedBody,
-		"local_base":    string(doc.Body),
-		"outgoing_base": outgoing,
-		"meta_base":     metaBase,
-		"content_type":  targetCT,
-	}
-	if len(docLinks) > 0 {
-		record["doc_links"] = docLinks
-	}
-	if len(registered) > 0 {
-		record["links"] = registered
-	}
-	if targetCT == 1 && len(selectedURLs) > 0 {
-		record["attachment_urls"] = selectedURLs
-	}
-	remembered := rememberRemotePathsForSources(saved, baseURL, up.extraRemotePaths, up.remoteSources...)
-	if len(remembered) > 0 {
-		record["remote_paths"] = remembered
-	}
-	if err := SaveState(baseURL, doc.Entity, eid, docPath, record); err != nil {
-		return "", err
-	}
-	if !unchanged && targetCT != 1 {
-		WarnRawHTMLOnV6(ctx, api, string(doc.Body), stderr)
-	}
-
-	for _, tag := range newMetaTags(meta, remoteDoc) {
-		if err := api.AddTag(ctx, doc.Entity, eid, tag); err != nil {
-			return "", err
-		}
-	}
-
-	hasLink := func(list [][]any, ent string, id int) bool {
-		for _, pair := range list {
-			if len(pair) == 2 {
-				if pe, ok := pair[0].(string); ok && pe == ent {
-					if pid, ok := anyToInt(pair[1]); ok && pid == id {
-						return true
-					}
-				}
-			}
-		}
-		return false
-	}
-
-	normBase := strings.TrimRight(baseURL, "/")
-	var newLinks [][]any
-	for _, lt := range linkTargets {
-		if lt.baseURL != normBase || (lt.entity == doc.Entity && lt.id == eid) {
+	for _, ref := range p.up.approved.Refs {
+		if ref.File == "" {
 			continue
 		}
-		if hasLink(registered, lt.entity, lt.id) || hasLink(newLinks, lt.entity, lt.id) {
-			continue
+		var target string
+		if u, ok := p.up.reused[ref.File]; ok {
+			target = transclude.DownloadURL(p.baseURL, u)
+		} else {
+			target = "UPLOAD_PENDING:" + filepath.Base(ref.File)
 		}
-		if err := api.AddLink(ctx, doc.Entity, eid, lt.entity, lt.id); err != nil {
-			return "", err
-		}
-		newLinks = append(newLinks, []any{lt.entity, lt.id})
-		allLinks := make([][]any, 0, len(registered)+len(newLinks))
-		allLinks = append(allLinks, registered...)
-		allLinks = append(allLinks, newLinks...)
-		updated := make(map[string]any, len(record)+1)
-		for k, v := range record {
-			updated[k] = v
-		}
-		updated["links"] = allLinks
-		if err := SaveState(baseURL, doc.Entity, eid, docPath, updated); err != nil {
-			return "", err
+		target += ref.Fragment
+		_, _ = fmt.Fprintf(p.stdout, "%s -> %s\n", ref.Path, target)
+	}
+	for _, ref := range p.up.approved.Refs {
+		if ref.Doc != "" {
+			_, _ = fmt.Fprintf(p.stdout, "%s -> %s%s\n", ref.Path, p.linkURLs[ref.Doc], ref.Fragment)
 		}
 	}
+	if p.targetCT != 1 {
+		WarnRawHTMLOnV6(ctx, p.api, string(p.doc.Body), p.stderr)
+	}
+}
 
-	title := strField(meta.Values, "title")
+func (p *pushRun) createRemoteEntity(ctx context.Context) (func(), error) {
+	title := strField(p.meta.Values, "title")
 	if title == "" {
-		title = PathStem(filepath.Base(docPath))
+		title = PathStem(filepath.Base(p.doc.Path))
 	}
-	bodyChanged := !adopted && (!hasBase || savedBaseContentType(saved) != targetCT || doc.Body != LocalBody(strField(saved, "local_base")) || !remoteUnchanged || curCT != targetCT)
-	reusedCount := len(approved.Files) - len(newUploads)
-	newCount := len(newUploads)
-	modeLabel := contentTypeName(targetCT)
-	_, _ = fmt.Fprintf(stdout, "pushed %s/%d: %s\n", doc.Entity, eid, title)
-	if isNew {
-		_, _ = fmt.Fprintf(stdout, "  created (id: %d written to %s)\n", eid, filepath.Base(docPath))
+	created, err := p.api.Create(ctx, p.doc.Entity, title, p.targetCT)
+	if err != nil {
+		return nil, err
+	}
+	eid, err := frontmatter.ParseServerID(created["id"])
+	if err != nil {
+		return nil, err
+	}
+	unlockNew, err := state.Lock(p.baseURL, p.doc.Entity, strconv.Itoa(eid))
+	if err != nil {
+		return nil, err
+	}
+	if err := MarkCreated(p.baseURL, p.doc.Entity, eid, p.doc.Path, p.targetCT); err != nil {
+		unlockNew()
+		return nil, fmt.Errorf("created %s/%d, but failed to save local state: %w", p.doc.Entity, eid, err)
+	}
+	p.meta.Set("id", eid)
+	p.meta.Set("entity", p.doc.Entity)
+	p.meta.Set("profile", p.resolvedProfile)
+	if verifyDocUnchanged(p.doc.Path, p.doc.raw, "push") != nil {
+		unlockNew()
+		return nil, fmt.Errorf("created %s/%d, but %s changed during push, so the id was not written to it", p.doc.Entity, eid, filepath.Base(p.doc.Path))
+	}
+	if err := AtomicWriteDoc(p.doc.Path, frontmatter.Render(p.meta, p.doc.rawBody)); err != nil {
+		unlockNew()
+		return nil, fmt.Errorf("created %s/%d, but failed to write %s: %w", p.doc.Entity, eid, filepath.Base(p.doc.Path), err)
+	}
+	p.doc.ID = eid
+	p.doc.HasID = true
+	p.remote = &Remote{API: p.api, Entity: p.doc.Entity, ID: eid, BaseURL: p.baseURL}
+	return unlockNew, nil
+}
+
+func (p *pushRun) checkPreWrite(ctx context.Context, doneUploads []plan.ApprovedUploadPath, didNarrow bool) error {
+	latest, err := p.remote.Get(ctx)
+	if err != nil {
+		return err
+	}
+	detail := htmlPushFailureDetail(doneUploads, didNarrow)
+	if truthyField(latest, "locked") {
+		return fmt.Errorf("%s/%d is locked; unlock it in the Web UI to push (--force does not override a lock)%s", p.doc.Entity, p.remote.ID, detail)
+	}
+	latestBody := RemoteBody(strField(latest, "body"))
+	latestCT := remoteContentType(latest)
+	if latestCT != p.initialCT {
+		return fmt.Errorf("remote mode changed before body update%s", detail)
+	}
+	if latestBody != p.remoteBody {
+		if p.saved.hasBase() {
+			latestUploads, err := p.remote.Uploads(ctx, latest)
+			if err != nil {
+				return err
+			}
+			return raiseConflict(ctx, p.doc.Path, p.doc.Meta, latestBody, latestCT, p.saved, latestUploads, p.remote, p.cfg, "remote changed before body update; body was not updated"+detail, p.stderr)
+		}
+		return fmt.Errorf("remote changed before body update%s", detail)
+	}
+	return nil
+}
+
+func (p *pushRun) syncEntityLinks(ctx context.Context, record *savedState) (int, error) {
+	seen := make(map[entityLink]bool, len(record.Links))
+	for _, link := range record.Links {
+		seen[link] = true
+	}
+	normBase := strings.TrimRight(p.baseURL, "/")
+	added := 0
+	for _, lt := range p.linkTargets {
+		if lt.baseURL != normBase || (lt.entity == p.doc.Entity && lt.id == p.doc.ID) {
+			continue
+		}
+		link := entityLink{entity: lt.entity, id: lt.id}
+		if seen[link] {
+			continue
+		}
+		if err := p.api.AddLink(ctx, p.doc.Entity, p.doc.ID, lt.entity, lt.id); err != nil {
+			return added, err
+		}
+		seen[link] = true
+		record.Links = append(record.Links, link)
+		added++
+		if err := saveState(p.baseURL, p.doc.Entity, p.doc.ID, p.doc.Path, record); err != nil {
+			return added, err
+		}
+	}
+	return added, nil
+}
+
+type pushReport struct {
+	newLinks  int
+	dateValue string
+	shareURL  string
+}
+
+func (p *pushRun) writeReport(r pushReport) string {
+	title := strField(p.meta.Values, "title")
+	if title == "" {
+		title = PathStem(filepath.Base(p.doc.Path))
+	}
+	bodyChanged := !p.adopted && (!p.saved.hasBase() || p.saved.baseContentType() != p.targetCT || p.doc.Body != p.saved.localBase() || !p.remoteUnchanged || p.curCT != p.targetCT)
+	newCount := len(p.up.newUploads)
+	reusedCount := len(p.up.approved.Files) - newCount
+	modeLabel := contentTypeName(p.targetCT)
+	_, _ = fmt.Fprintf(p.stdout, "pushed %s/%d: %s\n", p.doc.Entity, p.doc.ID, title)
+	if p.isNew {
+		_, _ = fmt.Fprintf(p.stdout, "  created (id: %d written to %s)\n", p.doc.ID, filepath.Base(p.doc.Path))
 	}
 	if bodyChanged {
-		_, _ = fmt.Fprintf(stdout, "  body updated (%s)\n", modeLabel)
+		_, _ = fmt.Fprintf(p.stdout, "  body updated (%s)\n", modeLabel)
 	} else {
-		_, _ = fmt.Fprintf(stdout, "  body unchanged (%s)\n", modeLabel)
+		_, _ = fmt.Fprintf(p.stdout, "  body unchanged (%s)\n", modeLabel)
 	}
 	named := ""
 	if newCount > 0 {
 		newBaseNames := make([]string, newCount)
-		for i, ap := range newUploads {
+		for i, ap := range p.up.newUploads {
 			newBaseNames[i] = filepath.Base(ap.Path())
 		}
 		named = fmt.Sprintf(" (%s)", strings.Join(newBaseNames, ", "))
 	}
-	_, _ = fmt.Fprintf(stdout, "  uploads: %d reused, %d new%s\n", reusedCount, newCount, named)
-	if len(newLinks) > 0 {
-		_, _ = fmt.Fprintf(stdout, "  links: %d new\n", len(newLinks))
+	_, _ = fmt.Fprintf(p.stdout, "  uploads: %d reused, %d new%s\n", reusedCount, newCount, named)
+	if r.newLinks > 0 {
+		_, _ = fmt.Fprintf(p.stdout, "  links: %d new\n", r.newLinks)
 	}
-	if len(permChanges) > 0 {
-		applied := make([]string, len(permChanges))
-		for i, ch := range permChanges {
+	if len(p.pm.permChanges) > 0 {
+		applied := make([]string, len(p.pm.permChanges))
+		for i, ch := range p.pm.permChanges {
 			applied[i] = fmt.Sprintf("%s=%s", ch.Field, ch.Keyword)
 		}
-		_, _ = fmt.Fprintf(stdout, "  permissions: %s\n", strings.Join(applied, " "))
+		_, _ = fmt.Fprintf(p.stdout, "  permissions: %s\n", strings.Join(applied, " "))
 	}
-	if dateChanged {
-		_, _ = fmt.Fprintf(stdout, "  date: %s\n", payload["date"])
+	if r.dateValue != "" {
+		_, _ = fmt.Fprintf(p.stdout, "  date: %s\n", r.dateValue)
 	}
-	if shareURL := strField(stored, "sharelink"); shareURL != "" {
-		_, _ = fmt.Fprintf(stdout, "  → %s\n", shareURL)
+	if r.shareURL != "" {
+		_, _ = fmt.Fprintf(p.stdout, "  → %s\n", r.shareURL)
 	}
 	var details []string
-	if isNew {
+	if p.isNew {
 		details = append(details, "created")
 	}
 	if bodyChanged {
@@ -998,8 +732,374 @@ func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 	if newCount > 0 {
 		details = append(details, fmt.Sprintf("%d new upload(s)", newCount))
 	}
-	if len(newLinks) > 0 {
-		details = append(details, fmt.Sprintf("%d new link(s)", len(newLinks)))
+	if r.newLinks > 0 {
+		details = append(details, fmt.Sprintf("%d new link(s)", r.newLinks))
 	}
-	return fmt.Sprintf("pushed (%s)", strings.Join(details, ", ")), nil
+	return fmt.Sprintf("pushed (%s)", strings.Join(details, ", "))
+}
+
+func checkPushLocal(doc *Document, force bool) error {
+	if force {
+		return nil
+	}
+	if checkUnresolvedMergeMarkers(string(doc.Body)) {
+		return fmt.Errorf("unresolved merge markers in %s; resolve them or use --force", doc.Path)
+	}
+	if strings.TrimSpace(string(doc.Body)) == "" {
+		return errors.New("refusing to push an empty body; use --force to overwrite with an empty body")
+	}
+	return nil
+}
+
+func normalizePushMeta(orig frontmatter.Meta) frontmatter.Meta {
+	meta := orig.Clone()
+	for _, key := range []string{"entity", "category", "status"} {
+		if v, exists := meta.Values[key]; exists && v != nil {
+			meta.Set(key, fmt.Sprint(v))
+		}
+	}
+	if meta.Has("tags") {
+		meta.Set("tags", metaTags(meta))
+	}
+	return meta
+}
+
+func (p *pushRun) checkRemoteConflict(ctx context.Context) error {
+	hasBase := p.saved.hasBase()
+	resuming := p.saved.canResume(p.remoteBody, p.curCT, p.baseURL)
+	p.remoteUnchanged = hasBase && remoteMatchesBase(p.remoteBody, p.saved.remoteBase(), p.curCT, p.saved.baseContentType(), p.baseURL)
+
+	if p.doc.HasID && !hasBase {
+		uploads, err := p.ensureUploads(ctx)
+		if err != nil {
+			return err
+		}
+		if p.pm.matchesRemote() && tryAdoptNoBase(p.doc, p.targetCT, p.curCT, p.remoteDoc, p.saved, uploads, p.cfg, p.baseURL, p.opts.WorkDir) != nil {
+			p.adopted = true
+		} else if !p.opts.Force {
+			return errors.New("base unavailable on this machine; run elport pull first. --force overwrites the remote without comparing")
+		}
+	}
+	if p.remote != nil && hasBase && !resuming && !p.remoteUnchanged && !p.opts.Force {
+		msg := "remote changed (edited in the Web UI?); run elport pull, then elport merge. --force discards the remote edit"
+		if p.opts.DryRun {
+			return errors.New(msg)
+		}
+		uploads, err := p.ensureUploads(ctx)
+		if err != nil {
+			return err
+		}
+		return raiseConflict(ctx, p.doc.Path, p.doc.Meta, p.remoteBody, p.curCT, p.saved, uploads, p.remote, p.cfg, msg, p.stderr)
+	}
+	if p.opts.Force && p.remote != nil && hasBase && !resuming && !p.remoteUnchanged && !p.opts.DryRun && p.stderr != nil {
+		_, _ = fmt.Fprintln(p.stderr, "warning: --force is discarding a remote change (the Web-side edit will be lost)")
+	}
+	if resuming && !p.opts.DryRun && p.remoteBody != "" && p.stderr != nil {
+		_, _ = fmt.Fprintln(p.stderr, "warning: resuming an interrupted creation; the remote body is being overwritten")
+	}
+	return nil
+}
+
+func (p *pushRun) confirmPushChanges(ctx context.Context) error {
+	if p.modeSwitching {
+		detail := fmt.Sprintf("%s → %s", contentTypeName(p.curCT), contentTypeName(p.targetCT))
+		question := fmt.Sprintf("switch %s/%d from %s to %s?", p.doc.Entity, p.doc.ID, contentTypeName(p.curCT), contentTypeName(p.targetCT))
+		if err := confirmPrompt(ctx, "format switch", detail, question, p.opts); err != nil {
+			return err
+		}
+	}
+	if err := confirmPermissionWidening(ctx, p.pm.permChanges, p.opts); err != nil {
+		return err
+	}
+	if p.doc.HasID {
+		warnPermissionNarrowing(p.doc.Path, p.pm.permChanges, p.remoteDoc, p.stderr)
+	}
+	return nil
+}
+
+func (p *pushRun) uploadAndResolveURLs(ctx context.Context) (map[string]string, error) {
+	rawUploaded := make(map[string]map[string]any, len(p.up.newUploads))
+	for _, ap := range p.up.newUploads {
+		u, err := p.remote.Upload(ctx, ap)
+		if err != nil {
+			return nil, err
+		}
+		rawUploaded[ap.Path()] = u
+	}
+	uploaded, err := completeUploads(ctx, p.remote, rawUploaded)
+	if err != nil {
+		return nil, err
+	}
+	urls := make(map[string]string, len(p.up.approved.Files)+len(p.linkURLs))
+	for _, ap := range p.up.approved.Files {
+		u, ok := p.up.reused[ap.Path()]
+		if !ok {
+			u = uploaded[ap.Path()]
+		}
+		urls[ap.Path()] = transclude.DownloadURL(p.remote.BaseURL, u)
+	}
+	for k, v := range p.linkURLs {
+		urls[k] = v
+	}
+	return urls, nil
+}
+
+func renderOutgoingBody(body LocalBody, approved *plan.Result, urls map[string]string, targetCT int) (string, string, error) {
+	outgoing := transclude.ReplaceSpans(string(body), approved.Refs, urls)
+	if targetCT != 1 {
+		return outgoing, outgoing, nil
+	}
+	sent, err := render.MarkdownToHTML(outgoing)
+	if err != nil {
+		return "", "", err
+	}
+	return outgoing, sent, nil
+}
+
+func (p *pushRun) isUnchanged(docLinks map[string]map[string]string, selectedURLs []string, payload map[string]any) bool {
+	payloadMatches := p.pm.payloadMatchesRemote(payload)
+	if p.adopted && len(p.up.newUploads) == 0 && payloadMatches {
+		return true
+	}
+	attachmentsMatch := p.targetCT != 1 || slices.Equal(selectedURLs, p.saved.AttachmentURLs)
+	return p.saved.hasBase() &&
+		!p.pendingCreate &&
+		p.saved.baseContentType() == p.targetCT &&
+		p.curCT == p.targetCT &&
+		p.doc.Body == p.saved.localBase() &&
+		p.remoteUnchanged &&
+		docLinksEqual(docLinks, p.saved.DocLinks) &&
+		len(p.up.newUploads) == 0 &&
+		attachmentsMatch &&
+		len(transclude.UnmatchedDownloadURLs(string(p.remoteBody), p.uploads, p.baseURL)) == 0 &&
+		payloadMatches
+}
+
+func (p *pushRun) applyRemotePatch(ctx context.Context, payload map[string]any, sent string, unchanged bool) (map[string]any, string, error) {
+	stored := p.remoteDoc
+	if !unchanged {
+		var err error
+		stored, err = p.remote.Patch(ctx, payload)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	if ct, ok := intField(stored, "content_type"); !ok || ct != p.targetCT {
+		if p.targetCT == 1 {
+			return nil, "", errors.New("the server did not store this entity in html mode (content_type != 1)")
+		}
+		return nil, "", errors.New("the server kept this entity out of markdown mode (eLabFTW 5.3.11 to 5.5.2 ignore content_type); upgrade eLabFTW")
+	}
+	storedBody, hasStoredBody := ExtractPatchBody(stored)
+	if !unchanged && !hasStoredBody {
+		return nil, "", errors.New("server PATCH response did not include a valid body field")
+	}
+	if unchanged && !hasStoredBody {
+		storedBody = strField(stored, "body")
+	}
+	if !unchanged && p.targetCT == 1 && p.stderr != nil && !render.EquivHTML(sent, storedBody, p.baseURL) {
+		_, _ = fmt.Fprintln(p.stderr, "warning: server modified or stripped unsupported HTML attributes/styles/classes on save; stored body saved as base")
+	}
+	return stored, storedBody, nil
+}
+
+func Push(ctx context.Context, docPath string, api API, cfg *config.Data, opts PushOptions, stdout, stderr io.Writer) (string, error) {
+	doc, err := ReadDocument(docPath, cfg)
+	if err != nil {
+		return "", err
+	}
+	return PushDocument(ctx, doc, api, cfg, opts, stdout, stderr)
+}
+
+func PushDocument(ctx context.Context, doc *Document, api API, cfg *config.Data, opts PushOptions, stdout, stderr io.Writer) (string, error) {
+	if err := checkPushLocal(doc, opts.Force); err != nil {
+		return "", err
+	}
+	meta := normalizePushMeta(doc.Meta)
+	resolvedProfile, baseURL, _, err := config.BaseTarget(cfg, opts.Profile, metaProfile(meta))
+	if err != nil {
+		return "", err
+	}
+
+	p := &pushRun{
+		api:             api,
+		doc:             doc,
+		meta:            meta,
+		metaBase:        syncedMeta(meta),
+		remoteDoc:       map[string]any{},
+		saved:           &savedState{},
+		cfg:             cfg,
+		opts:            opts,
+		baseURL:         baseURL,
+		resolvedProfile: resolvedProfile,
+		stdout:          stdout,
+		stderr:          stderr,
+	}
+
+	if doc.HasID {
+		unlockState, err := state.Lock(baseURL, doc.Entity, strconv.Itoa(doc.ID))
+		if err != nil {
+			return "", err
+		}
+		defer unlockState()
+		if !opts.DryRun && doc.raw != nil {
+			if err := verifyDocUnchanged(doc.Path, doc.raw, "push"); err != nil {
+				return "", err
+			}
+		}
+		p.remote = &Remote{API: api, Entity: doc.Entity, ID: doc.ID, BaseURL: baseURL}
+		p.saved, err = loadState(baseURL, doc.Entity, doc.ID)
+		if err != nil {
+			return "", err
+		}
+		if err := checkWorkingCopy(p.saved, doc.Path, doc.Entity, doc.ID); err != nil {
+			return "", err
+		}
+	} else if err := CheckTrackedPath(baseURL, doc.Path, doc.Entity); err != nil {
+		return "", err
+	}
+
+	if p.remote != nil {
+		p.remoteDoc, err = p.remote.Get(ctx)
+		if err != nil {
+			return "", err
+		}
+	}
+	if truthyField(p.remoteDoc, "locked") {
+		return "", fmt.Errorf("%s/%d is locked; unlock it in the Web UI to push (--force does not override a lock)", doc.Entity, doc.ID)
+	}
+
+	docFormat := DocFormat(doc.Meta)
+	if p.remote != nil {
+		p.curCT = remoteContentType(p.remoteDoc)
+	}
+	p.targetCT, err = resolveEffectiveContentType(docFormat, doc.HasID, true, p.curCT, p.saved, doc.Entity, doc.ID)
+	if err != nil {
+		return "", err
+	}
+	localPlan, err := planLocalForCT(string(doc.Body), filepath.Dir(doc.Path), ignoreLayers(cfg), metaAttachments(meta), p.targetCT, stderr)
+	if err != nil {
+		return "", err
+	}
+	if err := p.resolveMetadata(ctx); err != nil {
+		return "", err
+	}
+
+	p.remoteBody = RemoteBody(strField(p.remoteDoc, "body"))
+	if err := p.checkRemoteConflict(ctx); err != nil {
+		return "", err
+	}
+	p.modeSwitching = doc.HasID && docFormat != "" && p.targetCT != p.curCT && strings.TrimSpace(string(p.remoteBody)) != ""
+	if !opts.DryRun {
+		if err := p.confirmPushChanges(ctx); err != nil {
+			return "", err
+		}
+	}
+
+	p.up, err = approveLocalUploads(localPlan, filepath.Dir(doc.Path), p.remote != nil, p.remoteDoc, p.saved, p.remoteBody, p.curCT, baseURL, stderr)
+	if err != nil {
+		return "", err
+	}
+	p.linkURLs, p.linkTargets, err = resolveDocumentLinks(p.up.approved.Refs, opts.WorkDir, stderr)
+	if err != nil {
+		return "", err
+	}
+	if p.remote != nil && (len(p.up.approved.Files) > 0 || strings.Contains(string(p.remoteBody), "app/download.php?")) {
+		if _, err := p.ensureUploads(ctx); err != nil {
+			return "", err
+		}
+	}
+	p.up.matchUploads(p.uploads)
+
+	if opts.DryRun {
+		p.writeDryRun(ctx)
+		return "dry run", nil
+	}
+	if err := confirmLargeUploads(ctx, p.up.newUploads, opts); err != nil {
+		return "", err
+	}
+
+	p.pendingCreate = p.saved.PendingCreate
+	p.isNew = !doc.HasID
+	if p.isNew {
+		unlockNew, err := p.createRemoteEntity(ctx)
+		if err != nil {
+			return "", err
+		}
+		defer unlockNew()
+		p.pendingCreate = true
+	}
+
+	p.initialCT = p.curCT
+	if p.isNew {
+		p.initialCT = p.targetCT
+	}
+	narrowedEarly := false
+	if narrowing := p.pm.narrowingPayload(); len(narrowing) > 0 && len(p.up.newUploads) > 0 {
+		if err := p.checkPreWrite(ctx, nil, false); err != nil {
+			return "", err
+		}
+		if _, err := p.remote.Patch(ctx, narrowing); err != nil {
+			return "", err
+		}
+		narrowedEarly = true
+	}
+
+	urls, err := p.uploadAndResolveURLs(ctx)
+	if err != nil {
+		return "", err
+	}
+	docLinks := writtenLinks(p.up.approved.Refs, string(doc.Body), urls)
+	outgoing, sent, err := renderOutgoingBody(doc.Body, p.up.approved, urls, p.targetCT)
+	if err != nil {
+		return "", err
+	}
+
+	payload := p.pm.patchPayload(sent, p.targetCT)
+	selectedURLs := selectedAttachmentURLs(p.up.approved, urls)
+	unchanged := p.isUnchanged(docLinks, selectedURLs, payload)
+	remembered := rememberRemotePathsForSources(p.saved, baseURL, p.up.extraRemotePaths, p.up.remoteSources...)
+	if !unchanged {
+		if err := p.checkPreWrite(ctx, p.up.newUploads, narrowedEarly); err != nil {
+			return "", err
+		}
+		if p.pendingCreate {
+			if err := saveState(baseURL, doc.Entity, doc.ID, doc.Path, p.saved.provisionalState(sent, p.targetCT, remembered)); err != nil {
+				return "", err
+			}
+		}
+	}
+
+	dateValue := ""
+	if !unchanged {
+		dateValue, _ = p.pm.dateDiffers(!p.isNew)
+	}
+	stored, storedBody, err := p.applyRemotePatch(ctx, payload, sent, unchanged)
+	if err != nil {
+		return "", err
+	}
+
+	record := syncedState(RemoteBody(storedBody), doc.Body, outgoing, p.metaBase, p.targetCT, docLinks, p.saved.Links, selectedURLs, remembered)
+	if err := saveState(baseURL, doc.Entity, doc.ID, doc.Path, record); err != nil {
+		return "", err
+	}
+	if !unchanged && p.targetCT != 1 {
+		WarnRawHTMLOnV6(ctx, api, string(doc.Body), stderr)
+	}
+
+	for _, tag := range newMetaTags(p.meta, p.remoteDoc) {
+		if err := api.AddTag(ctx, doc.Entity, doc.ID, tag); err != nil {
+			return "", err
+		}
+	}
+	newLinks, err := p.syncEntityLinks(ctx, record)
+	if err != nil {
+		return "", err
+	}
+
+	return p.writeReport(pushReport{
+		newLinks:  newLinks,
+		dateValue: dateValue,
+		shareURL:  strField(stored, "sharelink"),
+	}), nil
 }

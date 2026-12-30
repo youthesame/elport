@@ -84,44 +84,33 @@ func uploadKey(u transclude.Upload) string {
 func raiseConflict(
 	ctx context.Context,
 	docPath string,
+	meta frontmatter.Meta,
 	remoteBody RemoteBody,
 	remoteCT int,
-	saved map[string]any,
+	saved *savedState,
 	uploads []transclude.Upload,
 	remote *Remote,
 	cfg *config.Data,
 	message string,
 	stderr io.Writer,
 ) error {
-	raw, err := os.ReadFile(docPath)
-	if err != nil {
-		return err
-	}
-	if !utf8.Valid(raw) {
-		return fmt.Errorf("document is not valid UTF-8: %s", docPath)
-	}
-	normalized := strings.ReplaceAll(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\r", "\n")
-	meta, _, err := frontmatter.Parse(normalized)
-	if err != nil {
-		return err
-	}
 	explicitAtts := metaAttachments(meta)
 
 	docDir := filepath.Dir(docPath)
-	liftedRemote, err := liftRemoteForSync(remoteBody, remoteCT, saved, uploads, docDir, remote.BaseURL, HasBase(saved) && savedBaseContentType(saved) == remoteCT, cfg, explicitAtts)
+	liftedRemote, err := liftRemoteForSync(remoteBody, remoteCT, saved, uploads, docDir, remote.BaseURL, saved.hasBase() && saved.baseContentType() == remoteCT, cfg, explicitAtts)
 	if err != nil {
 		return err
 	}
 	remoteSource := liftedRemote.source
 	remoteOutgoing := liftedRemote.outgoing
 	remoteUsed := liftedRemote.used
-	baseSource := strField(saved, "local_base")
+	baseSource := string(saved.localBase())
 
 	var baseUsed []transclude.Upload
-	liftedBase, berr := liftRemoteForSync(RemoteBody(strField(saved, "remote_base")), savedBaseContentType(saved), saved, uploads, docDir, remote.BaseURL, false, cfg, explicitAtts)
+	liftedBase, berr := liftRemoteForSync(saved.remoteBase(), saved.baseContentType(), saved, uploads, docDir, remote.BaseURL, false, cfg, explicitAtts)
 	if berr == nil {
 		baseUsed = liftedBase.used
-		if remoteCT == 1 && HasBase(saved) && savedBaseContentType(saved) == 1 && liftedRemote.lossyConflict {
+		if remoteCT == 1 && saved.hasBase() && saved.baseContentType() == 1 && liftedRemote.lossyConflict {
 			baseSource = liftedBase.fullSource
 			remoteSource = liftedRemote.fullSource
 			remoteOutgoing = liftedRemote.fullOutgoing
@@ -192,28 +181,14 @@ func raiseConflict(
 		_, _ = fmt.Fprintf(stderr, "git merge-file -- %s %s %s\n", shellQuote(docPath), shellQuote(baseSidecar), shellQuote(sidecar))
 	}
 
-	updated := make(map[string]any, len(saved)+3)
-	for k, v := range saved {
-		updated[k] = v
-	}
-	updated["pending_remote"] = string(remoteBody)
-	updated["pending_remote_ct"] = remoteCT
-	updated["pending_local"] = remoteSource
-	updated["pending_outgoing"] = remoteOutgoing
-	delete(updated, "pending_create")
-	delete(updated, "body_sent")
-	delete(updated, "pending_body")
-	delete(updated, "pending_body_ct")
 	remembered := rememberRemotePathsForSources(
 		saved,
 		remote.BaseURL,
 		liftedRemote.remotePaths,
-		plan.RemoteSource{Body: strField(saved, "pending_remote"), ContentType: pendingRemoteContentType(saved)},
+		plan.RemoteSource{Body: string(saved.pendingRemote()), ContentType: saved.pendingRemoteContentType()},
 	)
-	if len(remembered) > 0 {
-		updated["remote_paths"] = remembered
-	}
-	if err := SaveState(remote.BaseURL, remote.Entity, remote.ID, "", updated); err != nil {
+	updated := saved.withConflict(remoteBody, remoteCT, remoteSource, remoteOutgoing, remembered)
+	if err := saveState(remote.BaseURL, remote.Entity, remote.ID, "", updated); err != nil {
 		return err
 	}
 	return errors.New(message)
@@ -228,49 +203,19 @@ func promotePendingRemote(baseURL, entity string, eid int, hasID bool, remoteSou
 		return err
 	}
 	defer unlockState()
-	saved, err := state.Load(baseURL, entity, strconv.Itoa(eid))
-	if err != nil || saved == nil {
+	saved, err := loadState(baseURL, entity, eid)
+	if err != nil || saved.PendingRemote == nil {
 		return err
 	}
-	if !hasKey(saved, "pending_remote") {
-		return nil
-	}
-	pendingCT := pendingRemoteContentType(saved)
-	updated := make(map[string]any, len(saved)+1)
-	for k, v := range saved {
-		updated[k] = v
-	}
-	updated["remote_base"] = strField(saved, "pending_remote")
-	if hasKey(saved, "pending_local") {
-		updated["local_base"] = strField(saved, "pending_local")
-	} else {
-		updated["local_base"] = remoteSource
-	}
-	if hasKey(saved, "pending_outgoing") {
-		updated["outgoing_base"] = strField(saved, "pending_outgoing")
-	} else {
-		delete(updated, "outgoing_base")
-	}
-	updated["content_type"] = pendingCT
-	delete(updated, "pending_remote")
-	delete(updated, "pending_remote_ct")
-	delete(updated, "pending_local")
-	delete(updated, "pending_outgoing")
-	delete(updated, "pending_create")
-	delete(updated, "body_sent")
-	delete(updated, "pending_body")
-	delete(updated, "pending_body_ct")
 	remembered := rememberRemotePathsForSources(
 		saved,
 		baseURL,
 		nil,
-		plan.RemoteSource{Body: strField(saved, "remote_base"), ContentType: savedBaseContentType(saved)},
-		plan.RemoteSource{Body: strField(saved, "pending_remote"), ContentType: pendingCT},
+		plan.RemoteSource{Body: string(saved.remoteBase()), ContentType: saved.baseContentType()},
+		plan.RemoteSource{Body: string(saved.pendingRemote()), ContentType: saved.pendingRemoteContentType()},
 	)
-	if len(remembered) > 0 {
-		updated["remote_paths"] = remembered
-	}
-	return SaveState(baseURL, entity, eid, "", updated)
+	updated := saved.promotePending(remoteSource, remembered)
+	return saveState(baseURL, entity, eid, "", updated)
 }
 
 func gitPath() string {

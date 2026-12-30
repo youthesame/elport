@@ -55,11 +55,11 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		return "", err
 	}
 	defer unlockState()
-	saved, err := state.Load(baseURL, doc.Entity, strconv.Itoa(doc.ID))
+	saved, err := loadState(baseURL, doc.Entity, doc.ID)
 	if err != nil {
 		return "", err
 	}
-	if err := CheckWorkingCopy(saved, docPath, doc.Entity, doc.ID); err != nil {
+	if err := checkWorkingCopy(saved, docPath, doc.Entity, doc.ID); err != nil {
 		return "", err
 	}
 	remoteDoc, err := remote.Get(ctx)
@@ -67,23 +67,22 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		return "", err
 	}
 	curCT := remoteContentType(remoteDoc)
-	targetCT, err := ResolveEffectiveContentType(DocFormat(doc.Meta), true, true, curCT, saved, doc.Entity, doc.ID)
+	targetCT, err := resolveEffectiveContentType(DocFormat(doc.Meta), true, true, curCT, saved, doc.Entity, doc.ID)
 	if err != nil {
 		return "", err
 	}
-	if HasBase(saved) {
-		savedCT := savedBaseContentType(saved)
+	hasBase := saved.hasBase()
+	if hasBase {
+		savedCT := saved.baseContentType()
 		if savedCT != curCT {
 			return "", fmt.Errorf("%s/%d mode mismatch (local base is %s, remote is %s); inspect with 'elport diff' or run 'elport push' to apply 'format: %s'", doc.Entity, doc.ID, contentTypeName(savedCT), contentTypeName(curCT), DocFormat(doc.Meta))
 		}
 	}
 
-	hasBase := HasBase(saved)
 	remoteBody := RemoteBody(strField(remoteDoc, "body"))
-	savedRemoteBase := RemoteBody(strField(saved, "remote_base"))
-	upToDate := hasBase && remoteMatchesBase(remoteBody, savedRemoteBase, curCT, savedBaseContentType(saved), baseURL)
-	baseMeta := savedMap(saved, "meta_base")
-	localDirty := hasBase && doc.Body != LocalBody(strField(saved, "local_base"))
+	upToDate := hasBase && remoteMatchesBase(remoteBody, saved.remoteBase(), curCT, saved.baseContentType(), baseURL)
+	baseMeta := saved.MetaBase
+	localDirty := hasBase && doc.Body != saved.localBase()
 	uploads, err := remote.Uploads(ctx, remoteDoc)
 	if err != nil {
 		return "", err
@@ -105,12 +104,7 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 			}
 			_, _ = fmt.Fprintf(stdout, "  metadata updated in %s\n", filepath.Base(docPath))
 		}
-		updated := make(map[string]any, len(saved)+1)
-		for k, v := range saved {
-			updated[k] = v
-		}
-		updated["meta_base"] = newBase
-		if err := SaveState(baseURL, doc.Entity, doc.ID, "", updated); err != nil {
+		if err := saveState(baseURL, doc.Entity, doc.ID, "", saved.withMetaBase(newBase)); err != nil {
 			return "", err
 		}
 		return UpToDate, nil
@@ -135,24 +129,9 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 					return "", err
 				}
 			}
-			record := map[string]any{
-				"remote_base":   string(remoteBody),
-				"local_base":    string(doc.Body),
-				"outgoing_base": adopted.outgoingBase,
-				"meta_base":     newBase,
-				"content_type":  curCT,
-			}
-			if len(adopted.docLinks) > 0 {
-				record["doc_links"] = adopted.docLinks
-			}
-			if curCT == 1 && len(adopted.attachmentURLs) > 0 {
-				record["attachment_urls"] = adopted.attachmentURLs
-			}
 			remembered := rememberRemotePathsForSources(saved, baseURL, extractRemotePathsForBody(string(remoteBody), curCT, baseURL))
-			if len(remembered) > 0 {
-				record["remote_paths"] = remembered
-			}
-			if err := SaveState(baseURL, doc.Entity, doc.ID, docPath, record); err != nil {
+			record := syncedState(remoteBody, doc.Body, adopted.outgoingBase, newBase, curCT, adopted.docLinks, nil, adopted.attachmentURLs, remembered)
+			if err := saveState(baseURL, doc.Entity, doc.ID, docPath, record); err != nil {
 				return "", err
 			}
 			_, _ = fmt.Fprintf(stdout, "adopted %s/%d: up to date\n", doc.Entity, doc.ID)
@@ -164,6 +143,7 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		return "", raiseConflict(
 			ctx,
 			docPath,
+			doc.Meta,
 			remoteBody,
 			curCT,
 			saved,
@@ -175,7 +155,7 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		)
 	}
 
-	lifted, err := liftRemoteForSync(remoteBody, curCT, saved, uploads, docDir, baseURL, hasBase && savedBaseContentType(saved) == curCT, cfg, metaAttachments(doc.Meta))
+	lifted, err := liftRemoteForSync(remoteBody, curCT, saved, uploads, docDir, baseURL, hasBase && saved.baseContentType() == curCT, cfg, metaAttachments(doc.Meta))
 	if err != nil {
 		return "", err
 	}
@@ -183,6 +163,7 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		return "", raiseConflict(
 			ctx,
 			docPath,
+			doc.Meta,
 			remoteBody,
 			curCT,
 			saved,
@@ -274,37 +255,19 @@ func PullDocument(ctx context.Context, doc *Document, api API, cfg *config.Data,
 		}
 	}
 
-	record := map[string]any{
-		"remote_base":   string(remoteBody),
-		"local_base":    string(source),
-		"outgoing_base": lifted.outgoing,
-		"meta_base":     newBase,
-		"content_type":  curCT,
-	}
-	for k, v := range carriedState(saved) {
-		record[k] = v
-	}
-	if len(lifted.validDocLinks) > 0 {
-		record["doc_links"] = lifted.validDocLinks
-	} else {
-		delete(record, "doc_links")
-	}
+	var attURLs []string
 	if curCT == 1 {
-		if attURLs := attachmentURLsFromRemoteBody(string(remoteBody), uploads, baseURL); len(attURLs) > 0 {
-			record["attachment_urls"] = attURLs
-		}
+		attURLs = attachmentURLsFromRemoteBody(string(remoteBody), uploads, baseURL)
 	}
 	remembered := rememberRemotePathsForSources(
 		saved,
 		baseURL,
 		lifted.remotePaths,
-		plan.RemoteSource{Body: strField(saved, "remote_base"), ContentType: savedBaseContentType(saved)},
-		plan.RemoteSource{Body: strField(saved, "pending_remote"), ContentType: pendingRemoteContentType(saved)},
+		plan.RemoteSource{Body: string(saved.remoteBase()), ContentType: saved.baseContentType()},
+		plan.RemoteSource{Body: string(saved.pendingRemote()), ContentType: saved.pendingRemoteContentType()},
 	)
-	if len(remembered) > 0 {
-		record["remote_paths"] = remembered
-	}
-	if err := SaveState(baseURL, doc.Entity, doc.ID, docPath, record); err != nil {
+	record := syncedState(remoteBody, source, lifted.outgoing, newBase, curCT, lifted.validDocLinks, saved.Links, attURLs, remembered)
+	if err := saveState(baseURL, doc.Entity, doc.ID, docPath, record); err != nil {
 		return "", err
 	}
 
