@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -62,11 +63,26 @@ func TestResolveUserOnlyFallsBackToPlaintextWhenKeyringUnavailable(t *testing.T)
 	writeUserConfig(t, home, "[profiles.default]\nbase_url = \"https://lab.example.test\"\napi_key = \"3-plain\"\n")
 	var warn strings.Builder
 	name, baseURL, key, _, err := config.ResolveUserOnly("", &fakeKeyring{err: errors.New("no dbus")}, &warn)
-	if err != nil || name != "default" || baseURL != "https://lab.example.test" || key.Reveal() != "3-plain" {
-		t.Fatalf("fallback: %s %s %v", name, baseURL, err)
+	if runtime.GOOS == "linux" {
+		if err != nil || name != "default" || baseURL != "https://lab.example.test" || key.Reveal() != "3-plain" {
+			t.Fatalf("fallback: %s %s %v", name, baseURL, err)
+		}
+		if !strings.Contains(warn.String(), "no OS keyring") {
+			t.Fatalf("missing plaintext warning: %q", warn.String())
+		}
+		return
 	}
-	if !strings.Contains(warn.String(), "no OS keyring") {
-		t.Fatalf("missing plaintext warning: %q", warn.String())
+	if err == nil {
+		t.Fatalf("expected error on %s when keyring is unavailable, got key=%q", runtime.GOOS, key.Reveal())
+	}
+	if !strings.Contains(err.Error(), "OS keyring unavailable") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if key.Reveal() != "" {
+		t.Fatalf("expected empty API key on error, got %q", key.Reveal())
+	}
+	if warn.Len() != 0 {
+		t.Fatalf("unexpected warning: %q", warn.String())
 	}
 }
 

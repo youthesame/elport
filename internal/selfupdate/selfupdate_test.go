@@ -99,6 +99,8 @@ func TestClassify(t *testing.T) {
 	plain := writeExe(t, dir, "bin/elport")
 	cask := writeExe(t, dir, "opt/homebrew/Caskroom/elport/0.2.2/elport")
 	cellar := writeExe(t, dir, "home/linuxbrew/.linuxbrew/cellar/elport/elport")
+	wingetUser := writeExe(t, dir, "AppData/Local/Microsoft/WinGet/Packages/youthesame.elport_Microsoft.Winget.Source_8wekyb3d8bbwe/elport.exe")
+	wingetMachine := writeExe(t, dir, "Program Files/WinGet/Packages/youthesame.elport_Microsoft.Winget.Source_8wekyb3d8bbwe/elport.exe")
 
 	cases := []struct {
 		name, stamped, module, exe string
@@ -108,6 +110,8 @@ func TestClassify(t *testing.T) {
 		{"release", "0.2.2", "", plain, "", "v0.2.2", true, true},
 		{"homebrew cask", "0.2.2", "", cask, "Homebrew", "v0.2.2", true, false},
 		{"homebrew cellar", "0.2.2", "", cellar, "Homebrew", "v0.2.2", true, false},
+		{"winget user", "0.2.2", "", wingetUser, "WinGet", "v0.2.2", true, false},
+		{"winget machine", "0.2.2", "", wingetMachine, "WinGet", "v0.2.2", true, false},
 		{"nix release", "abc1234", "", "/nix/store/abc-elport/bin/elport", "Nix", "abc1234", false, false},
 		{"go install", "", "v0.2.2", plain, "go install", "v0.2.2", true, false},
 		{"go install pseudo", "", "v0.0.0-20260101000000-abcdef123456", plain, "go install", "v0.0.0-20260101000000-abcdef123456", false, false},

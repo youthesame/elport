@@ -17,6 +17,7 @@ import (
 type fakeKeyring struct {
 	items map[string]string
 	err   error
+	onSet func()
 }
 
 func (f *fakeKeyring) Get(service, user string) (string, error) {
@@ -38,6 +39,9 @@ func (f *fakeKeyring) Set(service, user, password string) error {
 		f.items = map[string]string{}
 	}
 	f.items[service+":"+user] = password
+	if f.onSet != nil {
+		f.onSet()
+	}
 	return nil
 }
 
@@ -89,14 +93,29 @@ func TestKeyringNotFoundDoesNotFallbackToPlaintextTOML(t *testing.T) {
 	var warn bytes.Buffer
 	brokenKR := &fakeKeyring{err: errors.New("dbus unavailable")}
 	name, url, key, verify, err := config.Resolve(data, "", "", brokenKR, &warn)
-	if err != nil {
-		t.Fatalf("expected plaintext fallback when keyring backend is unavailable, got: %v", err)
-	}
-	if name != "lab" || url != "https://elab.example.test" || key.Reveal() != "plaintext-secret" || !verify {
-		t.Fatalf("unexpected fallback result: name=%q url=%q key=%q verify=%v", name, url, key.Reveal(), verify)
-	}
-	if !strings.Contains(warn.String(), config.PlaintextWarning) {
-		t.Errorf("expected plaintext warning, got %q", warn.String())
+	if runtime.GOOS == "linux" {
+		if err != nil {
+			t.Fatalf("expected plaintext fallback when keyring backend is unavailable, got: %v", err)
+		}
+		if name != "lab" || url != "https://elab.example.test" || key.Reveal() != "plaintext-secret" || !verify {
+			t.Fatalf("unexpected fallback result: name=%q url=%q key=%q verify=%v", name, url, key.Reveal(), verify)
+		}
+		if !strings.Contains(warn.String(), config.PlaintextWarning) {
+			t.Errorf("expected plaintext warning, got %q", warn.String())
+		}
+	} else {
+		if err == nil {
+			t.Fatalf("expected error on %s when keyring backend is unavailable, got key=%q", runtime.GOOS, key.Reveal())
+		}
+		if !strings.Contains(err.Error(), "OS keyring unavailable") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if key.Reveal() != "" {
+			t.Fatalf("expected empty API key on error, got %q", key.Reveal())
+		}
+		if warn.Len() != 0 {
+			t.Errorf("unexpected warning on %s: %q", runtime.GOOS, warn.String())
+		}
 	}
 }
 
@@ -182,9 +201,9 @@ func TestConfigLoginEnforces0600EvenOver0644File(t *testing.T) {
 	_ = os.MkdirAll(filepath.Dir(cfgPath), 0o700)
 	_ = os.WriteFile(cfgPath, []byte("default_profile = \"lab\"\n"), 0o644)
 
-	brokenKR := &fakeKeyring{err: errors.New("no keyring")}
+	kr := &fakeKeyring{}
 	var warn bytes.Buffer
-	if err := config.Login("lab", "https://elab.example.test", config.NewAPIKey("secret"), brokenKR, &warn); err != nil {
+	if err := config.Login("lab", "https://elab.example.test", config.NewAPIKey("secret"), kr, &warn); err != nil {
 		t.Fatalf("Login: %v", err)
 	}
 	if runtime.GOOS != "windows" {
@@ -223,5 +242,156 @@ func TestLoadFailsOnUnreadableElportignoreDirectory(t *testing.T) {
 	}
 	if _, err := config.Load(proj, proj, nil); err == nil {
 		t.Fatal("expected error when .elportignore cannot be read as a file")
+	}
+}
+
+func TestLoginKeyringUnavailableBehavior(t *testing.T) {
+	t.Run("without existing config", func(t *testing.T) {
+		_ = setupHome(t)
+		cfgPath, err := config.ConfigPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		krErr := errors.New("keyring locked")
+		brokenKR := &fakeKeyring{err: krErr}
+		var warn bytes.Buffer
+		err = config.Login("lab", "https://elab.example.test", config.NewAPIKey("secret"), brokenKR, &warn)
+		if runtime.GOOS == "linux" {
+			if err != nil {
+				t.Fatalf("Login on linux should fall back to plaintext, got: %v", err)
+			}
+			if !strings.Contains(warn.String(), config.PlaintextWarning) {
+				t.Errorf("expected plaintext warning, got %q", warn.String())
+			}
+			var after map[string]any
+			if _, err := toml.DecodeFile(cfgPath, &after); err != nil {
+				t.Fatalf("DecodeFile: %v", err)
+			}
+			profs := after["profiles"].(map[string]any)
+			lab := profs["lab"].(map[string]any)
+			if lab["api_key"] != "secret" {
+				t.Fatalf("expected plaintext api_key on linux fallback, got %#v", lab)
+			}
+			return
+		}
+		if err == nil {
+			t.Fatalf("expected Login error on %s when keyring is unavailable", runtime.GOOS)
+		}
+		if !errors.Is(err, krErr) || !strings.Contains(err.Error(), "OS keyring unavailable") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if _, statErr := os.Stat(cfgPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("config.toml should not be created on keyring failure, stat err = %v", statErr)
+		}
+		if warn.Len() != 0 {
+			t.Errorf("unexpected warning: %q", warn.String())
+		}
+	})
+
+	t.Run("preserves existing config bytes", func(t *testing.T) {
+		if runtime.GOOS == "linux" {
+			t.Skip("linux falls back to plaintext config.toml")
+		}
+		_ = setupHome(t)
+		cfgPath, err := config.ConfigPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		initial := "default_profile = \"other\"\n# keep exact bytes\n[profiles.other]\nbase_url = \"https://other.example.test\"\n"
+		if err := os.WriteFile(cfgPath, []byte(initial), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		krErr := errors.New("keyring locked")
+		brokenKR := &fakeKeyring{err: krErr}
+		var warn bytes.Buffer
+		err = config.Login("lab", "https://elab.example.test", config.NewAPIKey("secret"), brokenKR, &warn)
+		if err == nil {
+			t.Fatalf("expected Login error on %s when keyring is unavailable", runtime.GOOS)
+		}
+		if !errors.Is(err, krErr) || !strings.Contains(err.Error(), "OS keyring unavailable") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		got, readErr := os.ReadFile(cfgPath)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(got) != initial {
+			t.Fatalf("config.toml was modified on keyring failure:\ngot:\n%s\nwant:\n%s", got, initial)
+		}
+	})
+}
+
+func TestLoginRollsBackKeyringOnConfigWriteFailure(t *testing.T) {
+	_ = setupHome(t)
+	cfgPath, err := config.ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kr := &fakeKeyring{
+		onSet: func() {
+			if err := os.MkdirAll(cfgPath, 0o700); err != nil {
+				t.Errorf("MkdirAll: %v", err)
+			}
+		},
+	}
+	if err := config.Login("lab", "https://elab.example.test", config.NewAPIKey("secret"), kr, nil); err == nil {
+		t.Fatal("expected Login to fail when config.toml path is a directory")
+	}
+	if _, err := kr.Get("elport", "lab"); !errors.Is(err, config.ErrNotFound) {
+		t.Fatalf("expected rolled-back keyring entry to be absent, got err=%v", err)
+	}
+}
+
+func TestLogoutKeyringErrorCleansConfigAndReportsOnNonLinux(t *testing.T) {
+	_ = setupHome(t)
+	cfgPath, err := config.ConfigPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initial := "default_profile = \"lab\"\n[profiles.lab]\nbase_url = \"https://elab.example.test\"\napi_key = \"legacy-plain\"\n"
+	if err := os.WriteFile(cfgPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	krErr := errors.New("keyring backend down")
+	removed, err := config.Logout("lab", &fakeKeyring{err: krErr})
+	if !removed {
+		t.Fatal("expected removed=true after clearing plaintext api_key")
+	}
+
+	var after map[string]any
+	if _, decErr := toml.DecodeFile(cfgPath, &after); decErr != nil {
+		t.Fatalf("DecodeFile: %v", decErr)
+	}
+	if _, hasDefault := after["default_profile"]; hasDefault {
+		t.Errorf("default_profile was not removed: %#v", after)
+	}
+	profs := after["profiles"].(map[string]any)
+	lab := profs["lab"].(map[string]any)
+	if _, hasKey := lab["api_key"]; hasKey {
+		t.Errorf("api_key was not removed: %#v", lab)
+	}
+	if lab["base_url"] != "https://elab.example.test" {
+		t.Errorf("base_url mismatch: %#v", lab)
+	}
+
+	if runtime.GOOS == "linux" {
+		if err != nil {
+			t.Fatalf("Logout on linux should ignore keyring error, got: %v", err)
+		}
+		return
+	}
+	if err == nil {
+		t.Fatalf("expected Logout error on %s when keyring delete fails", runtime.GOOS)
+	}
+	if !errors.Is(err, krErr) || !strings.Contains(err.Error(), "OS keyring unavailable") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

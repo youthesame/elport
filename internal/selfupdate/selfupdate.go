@@ -75,6 +75,8 @@ func Classify(stamped, moduleVersion, executable string) Install {
 	switch {
 	case strings.Contains(lower, "/caskroom/") || strings.Contains(lower, "/cellar/"):
 		inst.Manager, inst.Advice = "Homebrew", "brew upgrade --cask youthesame/tap/elport"
+	case strings.Contains(lower, "/winget/packages/"):
+		inst.Manager, inst.Advice = "WinGet", "winget upgrade --id youthesame.elport --exact"
 	case strings.HasPrefix(slash, "/nix/store/"):
 		inst.Manager, inst.Advice = "Nix", "nix profile upgrade elport (or update your flake input)"
 	case stamped == "" && moduleVersion != "" && moduleVersion != "(devel)":
