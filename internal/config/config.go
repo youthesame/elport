@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -19,9 +20,15 @@ import (
 
 const PlaintextWarning = "note: no OS keyring; api_key stored in ~/.config/elport/config.toml (mode 600)"
 
+const allowPlaintextFallback = runtime.GOOS == "linux"
+
 const keyringService = "elport"
 
 var ErrNotFound = keyring.ErrNotFound
+
+func keyringUnavailableErr(err error) error {
+	return fmt.Errorf("OS keyring unavailable: %w; for commands other than elport mcp, set both ELABFTW_BASE_URL and ELABFTW_API_KEY", err)
+}
 
 type Keyring interface {
 	Get(service, user string) (string, error)
@@ -455,6 +462,9 @@ func resolveStored(data *Data, name string, kr Keyring, warn io.Writer) (string,
 		if errors.Is(err, ErrNotFound) {
 			return "", "", APIKey{}, false, fmt.Errorf("credentials unavailable for profile %s; run elport login", name)
 		}
+		if !allowPlaintextFallback {
+			return "", "", APIKey{}, false, keyringUnavailableErr(err)
+		}
 		cfgPath, pathErr := ConfigPath()
 		if pathErr != nil {
 			return "", "", APIKey{}, false, pathErr
@@ -492,6 +502,13 @@ func Login(name, rawURL string, apiKey APIKey, kr Keyring, warn io.Writer) error
 	if err != nil {
 		return err
 	}
+	if kr == nil {
+		kr = OSKeyring{}
+	}
+	setErr := kr.Set(keyringService, name, apiKey.Reveal())
+	if setErr != nil && !allowPlaintextFallback {
+		return keyringUnavailableErr(setErr)
+	}
 	profs := ensureProfilesMap(data)
 	prof, ok := profs[name].(map[string]any)
 	if !ok {
@@ -500,23 +517,20 @@ func Login(name, rawURL string, apiKey APIKey, kr Keyring, warn io.Writer) error
 	}
 	prof["base_url"] = strings.TrimRight(rawURL, "/")
 	delete(prof, "api_key")
+	if setErr != nil {
+		prof["api_key"] = apiKey.Reveal()
+	}
 	if def, _ := data["default_profile"].(string); def == "" {
 		data["default_profile"] = name
 	}
 	if err := writeTOML(cfgPath, data); err != nil {
+		if setErr == nil {
+			_ = kr.Delete(keyringService, name)
+		}
 		return err
 	}
-	if kr == nil {
-		kr = OSKeyring{}
-	}
-	if err := kr.Set(keyringService, name, apiKey.Reveal()); err != nil {
-		prof["api_key"] = apiKey.Reveal()
-		if writeErr := writeTOML(cfgPath, data); writeErr != nil {
-			return writeErr
-		}
-		if warn != nil {
-			_, _ = fmt.Fprintln(warn, PlaintextWarning)
-		}
+	if setErr != nil && warn != nil {
+		_, _ = fmt.Fprintln(warn, PlaintextWarning)
 	}
 	return nil
 }
@@ -526,7 +540,8 @@ func Logout(name string, kr Keyring) (bool, error) {
 	if kr == nil {
 		kr = OSKeyring{}
 	}
-	if err := kr.Delete(keyringService, name); err == nil {
+	delErr := kr.Delete(keyringService, name)
+	if delErr == nil {
 		removed = true
 	}
 	cfgPath, err := ConfigPath()
@@ -553,6 +568,9 @@ func Logout(name string, kr Keyring) (bool, error) {
 		if err := writeTOML(cfgPath, data); err != nil {
 			return removed, err
 		}
+	}
+	if delErr != nil && !errors.Is(delErr, ErrNotFound) && !allowPlaintextFallback {
+		return removed, fmt.Errorf("OS keyring unavailable: %w", delErr)
 	}
 	return removed, nil
 }

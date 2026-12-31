@@ -190,7 +190,7 @@ Document commands default to `report.md`, and sync commands also accept a direct
 | `profile [use <name>]` | List profiles or switch the default. |
 | `whoami` | Show auth details, server version, and read-only state. |
 | `mcp [install]` | Serve read-only MCP tools over stdio, or configure MCP clients with `install`. |
-| `self-update` | Replace this binary with the latest GitHub release after verifying its SHA-256 (`--check` only reports; `--version vX.Y.Z` picks a release; Homebrew, Nix, and `go install` builds are pointed to their package manager). |
+| `self-update` | Replace this binary with the latest GitHub release after verifying its SHA-256 (`--check` only reports; `--version vX.Y.Z` picks a release; Homebrew, WinGet, Nix, and `go install` builds are pointed to their package manager). |
 
 **Shared options**: `-n`/`--dry-run` previews a push; `-f`/`--force` overwrites remote changes; `-y`/`--yes` skips confirmation prompts; `--profile <name>` and `--entity {experiments,items}` choose the target.
 
@@ -198,7 +198,7 @@ Document commands default to `report.md`, and sync commands also accept a direct
 
 **No credentials in the project. No telemetry.** The elport CLI sends eLabFTW requests only to the HTTPS origin of your configured `base_url` and refuses cross-origin redirects. The CLI sends no telemetry, collects no usage analytics, and performs no automatic update checks; it contacts GitHub Releases only when you explicitly run `elport self-update`.
 
-- **Credentials**: API keys live in the OS keyring and non-secret settings in `~/.config/elport/config.toml` (mode `600`). Order of precedence: `ELABFTW_BASE_URL` + `ELABFTW_API_KEY` env vars, OS keyring, then plaintext config fallback when no keyring exists.
+- **Credentials**: API keys live in the OS keyring and non-secret settings in `~/.config/elport/config.toml` (mode `600`). Order of precedence: `ELABFTW_BASE_URL` + `ELABFTW_API_KEY` env vars, then OS keyring. Windows and macOS never fall back to plaintext storage; only Linux builds fall back to `~/.config/elport/config.toml` (mode `600`) with a warning when Secret Service is unavailable.
 - **Profiles**: layered from `~/.config/elport/config.toml` to `<project>/.elport.toml` to `<dir>/.elport.toml`, or pinned with `profile:` in front matter.
 - **Read-only mode**: `ELPORT_READ_ONLY=1` or top-level `read_only = true` in any config layer blocks remote writes and cannot be disabled by a lower layer. For server-side enforcement, use a read-only eLabFTW API key.
 - **`.elportignore`**: `.gitignore`-style rules excluding files in a document directory from upload.
@@ -214,6 +214,7 @@ Detailed references ship inside the binary so they always match your installed v
 Repository docs:
 
 - [docs/ELABFTW-API.md](docs/ELABFTW-API.md): measured eLabFTW REST API behavior
+- [Privacy Policy](https://github.com/youthesame/elport/blob/main/docs/PRIVACY.md): local state, credential storage, retention, and network behavior
 - [AGENTS.md](AGENTS.md): invariants, architecture rules, and checks (`go vet ./... && go test -race ./...`; live checks only on the ephemeral `127.0.0.1` container from `testdata/contract/elab-container.sh`)
 - [`python` branch](https://github.com/youthesame/elport/tree/python): legacy Python `v0.1.x` line and historical ADRs
 

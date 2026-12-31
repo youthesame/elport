@@ -190,7 +190,7 @@ npx skills add youthesame/elport
 | `profile [use <name>]` | プロファイル一覧を表示、または既定を切り替えます。 |
 | `whoami` | 認証状態、サーバーバージョン、読み取り専用状態を確認します。 |
 | `mcp [install]` | 読み取り専用 MCP サーバーを stdio で起動します（`install` でクライアントを設定）。 |
-| `self-update` | SHA-256 を検証したうえで、このバイナリを GitHub の最新リリースに置き換えます（`--check` は確認のみ、`--version vX.Y.Z` でリリースを指定。Homebrew・Nix・`go install` 版は各パッケージマネージャーでの更新を案内します）。 |
+| `self-update` | SHA-256 を検証したうえで、このバイナリを GitHub の最新リリースに置き換えます（`--check` は確認のみ、`--version vX.Y.Z` でリリースを指定。Homebrew・WinGet・Nix・`go install` 版は各パッケージマネージャーでの更新を案内します）。 |
 
 **共通オプション**: `-n`/`--dry-run` は送信せずリハーサル、`-f`/`--force` はリモート変更を上書き、`-y`/`--yes` は確認プロンプトをスキップ、`--profile <name>` と `--entity {experiments,items}` で対象を指定します。
 
@@ -198,7 +198,7 @@ npx skills add youthesame/elport
 
 **プロジェクト内に認証情報を保存しません。テレメトリもありません。** elport CLI が eLabFTW にリクエストを送る先は、設定した `base_url` の HTTPS オリジンに限られます。別オリジンへのリダイレクトは拒否します。CLI はテレメトリの送信や利用状況の収集を行わず、自動のアップデート確認もしません。GitHub Releases に接続するのは、`elport self-update` を明示的に実行したときだけです。
 
-- **認証情報**: API キーは OS キーリング、非機密設定は `~/.config/elport/config.toml`（パーミッション `600`）に保存されます。優先順は `ELABFTW_BASE_URL` + `ELABFTW_API_KEY` 環境変数、OS キーリング、キーリング非搭載環境のみ平文フォールバックです。
+- **認証情報**: API キーは OS キーリング、非機密設定は `~/.config/elport/config.toml`（パーミッション `600`）に保存されます。優先順は `ELABFTW_BASE_URL` + `ELABFTW_API_KEY` 環境変数、次に OS キーリングです。Windows と macOS では平文フォールバックを行わず、Linux ビルドのみ Secret Service が利用できない場合に警告付きで `~/.config/elport/config.toml`（パーミッション `600`）へフォールバックします。
 - **プロファイル**: `~/.config/elport/config.toml` → `<project>/.elport.toml` → `<dir>/.elport.toml` の順に階層適用され、フロントマターの `profile:` でファイル単位に固定できます。
 - **読み取り専用モード**: `ELPORT_READ_ONLY=1` またはいずれかの設定階層のトップレベル `read_only = true` で書き込みを拒否し、下位階層では解除できません。サーバー側での強制には読み取り専用の eLabFTW API キーを使ってください。
 - **`.elportignore`**: `.gitignore` 形式でドキュメントディレクトリ内のファイルをアップロード対象から除外します。
@@ -214,6 +214,7 @@ npx skills add youthesame/elport
 リポジトリ内のドキュメント:
 
 - [docs/ELABFTW-API.md](docs/ELABFTW-API.md): 実測した eLabFTW REST API の挙動
+- [プライバシーポリシー（英語）](https://github.com/youthesame/elport/blob/main/docs/PRIVACY.md): ローカル同期状態、認証情報の保存、保持・削除、通信仕様
 - [AGENTS.md](AGENTS.md): 不変条件、アーキテクチャ境界、検証コマンド（`go vet ./... && go test -race ./...`。ライブ確認は `testdata/contract/elab-container.sh` が `127.0.0.1` に立てる使い捨てコンテナのみ）
 - [`python` ブランチ](https://github.com/youthesame/elport/tree/python): 旧 Python `v0.1.x` と過去の ADR 履歴
 
