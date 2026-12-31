@@ -108,6 +108,7 @@ func fetchImage(ctx context.Context, remote *elsync.Remote, u transclude.Upload)
 type viewInput struct {
 	ID     entityRef `json:"id"`
 	Entity string    `json:"entity"`
+	Images *bool     `json:"images"`
 }
 
 type inlineImage struct {
@@ -130,7 +131,18 @@ func (s *server) viewEntity(ctx context.Context, sess *session, in viewInput) (*
 	if err != nil {
 		return nil, err
 	}
-	notes, images := inlineImages(ctx, remote, r.Used)
+	var notes map[int]string
+	var images []inlineImage
+	if in.Images != nil && !*in.Images {
+		notes = map[int]string{}
+		for _, u := range r.Used {
+			if imageExts[ext(u)] {
+				notes[u.ID] = "not inlined: images=false"
+			}
+		}
+	} else {
+		notes, images = inlineImages(ctx, remote, r.Used)
+	}
 	res := text(renderEntity(r, notes))
 	for _, img := range images {
 		res.Content = append(res.Content,
@@ -150,6 +162,8 @@ func inlineImages(ctx context.Context, remote *elsync.Remote, used []transclude.
 		}
 		size := uploadSize(u)
 		switch {
+		case size > imageBudget:
+			notes[u.ID] = "not inlined: exceeds the 700 KiB inline image limit"
 		case len(selected) == maxImages:
 			notes[u.ID] = fmt.Sprintf("not inlined: at most %d images per view; use get_attachment", maxImages)
 		case size > remaining:
@@ -177,6 +191,8 @@ func inlineImages(ctx context.Context, remote *elsync.Remote, used []transclude.
 		switch {
 		case res.err != nil:
 			notes[u.ID] = fmt.Sprintf("not inlined: %v", res.err)
+		case len(res.data) > imageBudget:
+			notes[u.ID] = "not inlined: exceeds the 700 KiB inline image limit"
 		case total+len(res.data) > imageBudget:
 			notes[u.ID] = "not inlined: exceeds the 700 KiB image budget; use get_attachment"
 		default:
@@ -213,6 +229,13 @@ func renderEntity(r *elsync.ReadableEntity, notes map[int]string) string {
 		line("Format", "Markdown")
 	}
 
+	if len(r.ExtraFields) > 0 {
+		b.WriteString("\n## Extra Fields\n\n")
+		for _, ef := range r.ExtraFields {
+			fmt.Fprintf(&b, "- %s: %s\n", oneLine(ef.Label), oneLine(ef.Value))
+		}
+	}
+
 	b.WriteString("\n## Body\n\n----- BEGIN BODY -----\n")
 	b.WriteString(r.Body)
 	if r.Body != "" && !strings.HasSuffix(r.Body, "\n") {
@@ -233,7 +256,39 @@ func renderEntity(r *elsync.ReadableEntity, notes map[int]string) string {
 	if len(r.Links) > 0 {
 		b.WriteString("\n## Linked Entities\n\n")
 		for _, l := range r.Links {
-			fmt.Fprintf(&b, "- %s %s/%s: %s\n", l.Direction, l.Entity, l.ID, oneLine(l.Title))
+			ref := fmt.Sprintf("%s %s/%s", l.Direction, l.Entity, l.ID)
+			if l.URL != "" {
+				ref += " (" + l.URL + ")"
+			}
+			if title := oneLine(l.Title); title != "" {
+				fmt.Fprintf(&b, "- %s: %s\n", ref, title)
+			} else {
+				fmt.Fprintf(&b, "- %s\n", ref)
+			}
+		}
+	}
+	if len(r.Compounds) > 0 {
+		b.WriteString("\n## Linked Compounds\n\n")
+		for _, c := range r.Compounds {
+			var parts []string
+			if id := oneLine(c.ID); id != "" {
+				parts = append(parts, "#"+id)
+			}
+			if name := oneLine(c.Name); name != "" {
+				parts = append(parts, name)
+			}
+			if formula := oneLine(c.Formula); formula != "" {
+				parts = append(parts, formula)
+			}
+			if cas := oneLine(c.CAS); cas != "" {
+				parts = append(parts, "CAS "+cas)
+			}
+			if smiles := oneLine(c.SMILES); smiles != "" {
+				parts = append(parts, "SMILES: "+smiles)
+			}
+			if len(parts) > 0 {
+				fmt.Fprintf(&b, "- %s\n", strings.Join(parts, " · "))
+			}
 		}
 	}
 	if len(r.Comments) > 0 {
@@ -263,7 +318,12 @@ func renderEntity(r *elsync.ReadableEntity, notes map[int]string) string {
 		if note := notes[u.ID]; note != "" {
 			status += "; " + note
 		}
-		fmt.Fprintf(&b, "- upload_id %d · %s · %s · %s\n", u.ID, transclude.UploadName(u), humanSize(uploadSize(u)), status)
+		parts := []string{fmt.Sprintf("upload_id %d", u.ID), transclude.UploadName(u), humanSize(uploadSize(u))}
+		if c := oneLine(field(u.Extra, "comment")); c != "" {
+			parts = append(parts, "comment: "+c)
+		}
+		parts = append(parts, status)
+		fmt.Fprintf(&b, "- %s\n", strings.Join(parts, " · "))
 	}
 	if len(r.Unmatched) > 0 {
 		b.WriteString("\nAttachment URLs in the body that match none of this Entity's Attachments (left as URLs): " + strings.Join(r.Unmatched, ", ") + "\n")

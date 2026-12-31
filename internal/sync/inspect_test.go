@@ -37,7 +37,12 @@ func inspectFixture() *fakeAPI {
 		},
 		"experiments_links":   []any{map[string]any{"entityid": 9, "title": "Related Exp"}},
 		"related_items_links": []any{map[string]any{"entityid": 4, "title": "Buffer"}},
-		"compounds_links":     []any{map[string]any{"id": 1}},
+		"compounds_links": []any{map[string]any{
+			"id": 1, "name": "Pd(PPh3)4", "molecular_formula": "C72H60P4Pd",
+			"cas_number": "14221-01-3", "smiles": "c1ccc(cc1)P",
+			"molecular_weight": "0.00", "userid": 7,
+		}},
+		"metadata": `{"elabftw":{"display_main_text":true},"extra_fields":{"Temp":{"type":"number","unit":"C","units":["C","K"],"value":"80","position":2},"Solvent":{"type":"select","value":["DMSO","","H2O"],"allow_multi_values":true,"position":1},"Done":{"type":"checkbox","value":"on","position":4},"Flag":{"type":"checkbox","value":true,"position":3},"TieB":{"type":"text","value":"b","position":2},"NoPosZ":{"type":"number","value":0,"unit":"mL"},"NoPosA":{"type":"text","value":"alpha"},"Empty":{"type":"text","value":""},"Blank":{"type":"text","value":"   "},"NilVal":{"type":"text","value":null},"Unchecked":{"type":"checkbox","value":false},"EmptySlice":{"type":"select","value":["","  "]}}}`,
 		"comments": []any{
 			map[string]any{"fullname": "Grace", "created_at": "2026-11-23 10:00", "modified_at": "2026-11-23 11:00", "comment": "Check gel", "email": "grace@example.test", "orcid": "0000-0001", "userid": 3},
 		},
@@ -91,9 +96,33 @@ func TestInspectBuildsReadableEntity(t *testing.T) {
 	if len(r.Steps) != 2 || r.Steps[0].Body != "First step" || r.Steps[0].Finished || r.Steps[1].Body != "Second step" || !r.Steps[1].Finished {
 		t.Fatalf("steps: %+v", r.Steps)
 	}
-	if len(r.Links) != 2 || r.Links[0] != (sync.EntityLink{Direction: "links to", Entity: "experiments", ID: "9", Title: "Related Exp"}) ||
-		r.Links[1] != (sync.EntityLink{Direction: "linked from", Entity: "items", ID: "4", Title: "Buffer"}) {
+	if len(r.Links) != 2 ||
+		r.Links[0] != (sync.EntityLink{Direction: "links to", Entity: "experiments", ID: "9", URL: inspectBase + "/experiments.php?mode=view&id=9", Title: "Related Exp"}) ||
+		r.Links[1] != (sync.EntityLink{Direction: "linked from", Entity: "items", ID: "4", URL: inspectBase + "/database.php?mode=view&id=4", Title: "Buffer"}) {
 		t.Fatalf("links: %+v", r.Links)
+	}
+	wantExtra := []sync.ExtraField{
+		{Label: "Solvent", Value: "DMSO, H2O"},
+		{Label: "Temp", Value: "80 C"},
+		{Label: "TieB", Value: "b"},
+		{Label: "Flag", Value: "true"},
+		{Label: "Done", Value: "on"},
+		{Label: "NoPosA", Value: "alpha"},
+		{Label: "NoPosZ", Value: "0 mL"},
+	}
+	if len(r.ExtraFields) != len(wantExtra) {
+		t.Fatalf("extra fields len=%d: %+v", len(r.ExtraFields), r.ExtraFields)
+	}
+	for i := range wantExtra {
+		if r.ExtraFields[i] != wantExtra[i] {
+			t.Fatalf("extra field[%d] = %+v, want %+v", i, r.ExtraFields[i], wantExtra[i])
+		}
+	}
+	wantCompounds := []sync.EntityCompound{
+		{ID: "1", Name: "Pd(PPh3)4", Formula: "C72H60P4Pd", CAS: "14221-01-3", SMILES: "c1ccc(cc1)P"},
+	}
+	if len(r.Compounds) != 1 || r.Compounds[0] != wantCompounds[0] {
+		t.Fatalf("compounds: %+v", r.Compounds)
 	}
 	if len(r.Comments) != 1 || r.Comments[0] != (sync.EntityComment{Fullname: "Grace", CreatedAt: "2026-11-23 10:00", ModifiedAt: "2026-11-23 11:00", Text: "Check gel"}) {
 		t.Fatalf("comments: %+v", r.Comments)
@@ -110,6 +139,12 @@ func TestInspectBuildsReadableEntity(t *testing.T) {
 	}
 	if len(r.Unmatched) != 1 || r.Unmatched[0] != "missing.png" {
 		t.Fatalf("unmatched: %v", r.Unmatched)
+	}
+
+	doc["metadata"] = "{not valid json"
+	r2, err := sync.Inspect(context.Background(), remote, doc)
+	if err != nil || len(r2.ExtraFields) != 0 {
+		t.Fatalf("invalid metadata JSON must be ignored cleanly: %+v %v", r2, err)
 	}
 }
 

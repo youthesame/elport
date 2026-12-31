@@ -23,8 +23,8 @@ const (
 
 const listDescription = "Search or browse one Entity type. Returns one summary line per Entity with its Entity URL."
 
-const viewDescription = "Read one Entity in a single call: metadata, Entity URL, body (Markdown; HTML entities converted to Markdown), steps, related Entities, comments, " +
-	"and Attachment manifest (with upload_id). Supported body-referenced images are inlined automatically (up to 6, 700 KiB total); " +
+const viewDescription = "Read one Entity in a single call: metadata, extra fields, Entity URL, body (Markdown; HTML entities converted to Markdown), steps, linked Entities and compounds, comments, " +
+	"and Attachment manifest (with upload_id). Supported body-referenced images are inlined automatically (up to 6, 700 KiB total; set images=false to skip); " +
 	"do not call get_attachment for images already marked inlined."
 
 func attachmentDescription(executable string) string {
@@ -58,7 +58,7 @@ func listSchema() map[string]any {
 		"properties": map[string]any{
 			"entity": map[string]any{"type": "string", "enum": []string{"experiments", "items"}, "description": "experiments (default) for lab notebook runs, or items for lab resources/inventory (plasmids, reagents, samples, equipment, protocols)."},
 			"scope":  map[string]any{"type": "string", "enum": []string{"self", "team", "all"}, "description": "team (default) = readable Entities in the active team; self = only the API key owner's; all = every Entity the account can read."},
-			"query":  map[string]any{"type": "string", "description": "Free text or eLabFTW search syntax (author:\"Name\", category:\"Title\", status:\"Title\"). Never use tag: here (HTTP 400); use tags instead."},
+			"query":  map[string]any{"type": "string", "description": "Free text or eLabFTW search syntax (author:\"Name\", category:\"Title\", status:\"Title\", title:\"Term\", body:\"Term\", date:YYYY-MM-DD..YYYY-MM-DD, extrafield:\"Key\":\"Val\", AND/OR/NOT). Never use tag: here (HTTP 400); use tags instead."},
 			"tags":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Only Entities carrying every one of these tags."},
 			"order":  map[string]any{"type": "string", "enum": browse.Orders, "description": "Sort field (server default: id; date = editable Entity date, lastchange = Entity modification time, comment = latest comment posting time)."},
 			"sort":   map[string]any{"type": "string", "enum": []string{"asc", "desc"}, "description": "Sort direction (default: desc)."},

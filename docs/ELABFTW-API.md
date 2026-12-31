@@ -47,7 +47,9 @@
     `order=lastchange` misses new comments.
     Rows carry no comment count (not even with `full=1`); the single-entity `GET` has a `comments` array.
   - `q` takes the Web UI's search syntax: `author:"Name"`, `category:"Title"`, `status:"Title"` narrow by name and
-    combine. There is no `tag:` field (400); `tags[]=` narrows by tag, repeated tags must all match.
+    combine. It also supports `title:"Term"`, `body:"Term"`, `date:YYYY-MM-DD..YYYY-MM-DD` / `date:>=YYYY-MM-DD`,
+    `extrafield:"Key":"Val"`, and `AND`/`OR`/`NOT` (measured local contract container 6.0.9, 2026-12-31; identical
+    grammar in 5.6.15). There is no `tag:` field (400); `tags[]=` narrows by tag, repeated tags must all match.
 
 ## Body normalization (the fact most directly tied to conflict detection)
 

@@ -240,6 +240,12 @@ func TestToolsListWithoutLoginAndLazyAuth(t *testing.T) {
 		if tool.Name == "get_attachment" && !strings.Contains(tool.Description, `["/opt/elport/bin/elport","view","--profile","<Profile>","--attachment-id","<upload_id>","<Entity URL>"]`) {
 			t.Errorf("get_attachment description must carry the static save argv: %q", tool.Description)
 		}
+		if tool.Name == "list_entities" {
+			rawSchema := mustJSON(t, tool.InputSchema)
+			if !strings.Contains(rawSchema, "Never use tag:") {
+				t.Errorf("list_entities schema missing %q: %s", "Never use tag:", rawSchema)
+			}
+		}
 		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint {
 			t.Errorf("%s must be annotated read-only and non-destructive", tool.Name)
 		}
@@ -334,6 +340,8 @@ func TestViewEntityInlinesImagesWithinBudget(t *testing.T) {
 	f.files = map[int][]byte{
 		20: png(800 << 10), 21: p1, 22: []byte("not a jpeg"), 23: png(64), 24: p2, 25: p3, 26: i4, 27: i5, 28: i6, 29: []byte("a,b\n"),
 	}
+	dataCSV := upload(29, "data.csv", 4, "")
+	dataCSV["comment"] = "raw\nspectrum"
 	uploads := []any{
 		upload(20, "big.png", 800<<10, ""),
 		upload(21, "p1.png", 0, sum(p1)),
@@ -344,7 +352,7 @@ func TestViewEntityInlinesImagesWithinBudget(t *testing.T) {
 		upload(26, "i4.png", 64, ""),
 		upload(27, "i5.png", 64, ""),
 		upload(28, "i6.png", 64, ""),
-		upload(29, "data.csv", 4, ""),
+		dataCSV,
 		upload(30, ".hidden.png", 64, ""),
 	}
 	var body strings.Builder
@@ -356,10 +364,17 @@ func TestViewEntityInlinesImagesWithinBudget(t *testing.T) {
 	doc := map[string]any{
 		"id": 42, "title": "Imaging", "fullname": "Ada", "date": "2026-11-23", "modified_at": "2026-11-24", "content_type": 2,
 		"category_title": "Assay", "status_title": "Done", "locked": 0, "body": body.String(), "uploads": uploads,
-		"steps":                     []any{map[string]any{"ordering": 1, "finished": 1, "body": "Stain"}},
-		"items_links":               []any{map[string]any{"entityid": 3, "title": "Microscope"}},
+		"metadata": `{"elabftw":{"secret_meta_key":"secret_meta_val"},"extra_fields":{"Temp":{"type":"number","unit":"C","value":"80","position":2},"Solvent\nMix":{"type":"select","value":["DMSO","H2O"],"position":1},"Notes":{"type":"text","value":"line1\nline2"},"Empty":{"type":"text","value":""}}}`,
+		"steps":    []any{map[string]any{"ordering": 1, "finished": 1, "body": "Stain"}},
+		"items_links": []any{
+			map[string]any{"entityid": 3, "title": "Microscope"},
+			map[string]any{"entityid": 4, "title": ""},
+		},
 		"related_experiments_links": []any{map[string]any{"entityid": 40, "title": "Prep"}},
-		"comments":                  []any{map[string]any{"fullname": "Grace", "created_at": "2026-11-23 10:00", "modified_at": "2026-11-23 12:00", "comment": "Nice", "email": "grace@pii.example", "orcid": "0000-0002-PII"}},
+		"compounds_links": []any{
+			map[string]any{"id": 1, "name": "Pd(PPh3)4", "molecular_formula": "C72H60P4Pd", "cas_number": "14221-01-3", "smiles": "c1ccc(cc1)P", "molecular_weight": "999.99", "userid": 88},
+		},
+		"comments": []any{map[string]any{"fullname": "Grace", "created_at": "2026-11-23 10:00", "modified_at": "2026-11-23 12:00", "comment": "Nice", "email": "grace@pii.example", "orcid": "0000-0002-PII"}},
 	}
 	f.routes["experiments/42"] = mustJSON(t, doc)
 	cs := connect(t, f, kr)
@@ -371,22 +386,30 @@ func TestViewEntityInlinesImagesWithinBudget(t *testing.T) {
 	out := texts(res)
 	for _, want := range []string{
 		"# Imaging", "- Entity URL: " + f.srv.URL + "/experiments.php?mode=view&id=42", "- Category: Assay", "- Status: Done",
-		"----- BEGIN BODY -----\n![x](big.png)", "- [x] Stain", "- links to items/3: Microscope", "- linked from experiments/40: Prep",
+		"## Extra Fields\n\n- Solvent Mix: DMSO, H2O\n- Temp: 80 C\n- Notes: line1 line2\n",
+		"----- BEGIN BODY -----\n![x](big.png)", "- [x] Stain",
+		"- links to items/3 (" + f.srv.URL + "/database.php?mode=view&id=3): Microscope\n",
+		"- links to items/4 (" + f.srv.URL + "/database.php?mode=view&id=4)\n",
+		"- linked from experiments/40 (" + f.srv.URL + "/experiments.php?mode=view&id=40): Prep\n",
+		"## Linked Compounds\n\n- #1 · Pd(PPh3)4 · C72H60P4Pd · CAS 14221-01-3 · SMILES: c1ccc(cc1)P\n",
 		"### Grace · 2026-11-23 10:00 (edited)\n\nNice",
-		"upload_id 20 · big.png · 800.0 KiB · referenced in the body; not inlined: exceeds the 700 KiB image budget",
+		"upload_id 20 · big.png · 800.0 KiB · referenced in the body; not inlined: exceeds the 700 KiB inline image limit\n",
 		"upload_id 21 · p1.png · size unknown · referenced in the body; inlined\n",
 		"upload_id 22 · bad.jpg · 10 bytes · referenced in the body; not inlined: content is not a PNG, JPEG, WebP, or GIF image\n",
 		"upload_id 23 · sha.png · 64 bytes · referenced in the body; not inlined: attachment sha.png failed SHA-256",
 		"upload_id 25 · p3.webp · size unknown · referenced in the body; not inlined: exceeds the 700 KiB image budget; use get_attachment",
 		"upload_id 27 · i5.png · 64 bytes · referenced in the body; not inlined: at most 6 images per view; use get_attachment",
-		"upload_id 29 · data.csv · 4 bytes · not referenced in the body",
+		"upload_id 29 · data.csv · 4 bytes · comment: raw spectrum · not referenced in the body",
 		"Attachment upload_id 21: p1.png", "Attachment upload_id 24: p2.gif", "Attachment upload_id 26: i4.png",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
 	}
-	for _, banned := range []string{"grace@pii.example", "0000-0002-PII", ".hidden.png"} {
+	if strings.Index(out, "## Extra Fields") > strings.Index(out, "## Body") {
+		t.Errorf("Extra Fields should appear before Body:\n%s", out)
+	}
+	for _, banned := range []string{"grace@pii.example", "0000-0002-PII", ".hidden.png", "secret_meta_val", "999.99", "molecular_weight"} {
 		if strings.Contains(out, banned) {
 			t.Errorf("view_entity leaked %q", banned)
 		}
@@ -424,6 +447,98 @@ func TestViewEntityInlinesImagesWithinBudget(t *testing.T) {
 	htmlOut := texts(htmlRes)
 	if htmlRes.IsError || !strings.Contains(htmlOut, "- Format: HTML (converted to Markdown)") || !strings.Contains(htmlOut, `<h2 class="noisy">Objective</h2>`) || !strings.Contains(htmlOut, `<span style="color:red">Clean</span>`) {
 		t.Fatalf("html entity view: %q", htmlOut)
+	}
+}
+
+func TestViewEntityImagesOptionAndSingleImageLimit(t *testing.T) {
+	setHome(t)
+	f := newFake(t)
+	kr := &memKeyring{}
+	login(t, f, kr)
+
+	small := png(64)
+	huge := png(800 << 10)
+	medA := png(500 << 10)
+	medB := png(300 << 10)
+	f.files = map[int][]byte{
+		1: small,
+		2: []byte("a,b\n"),
+		3: small,
+		4: huge,
+		5: medA,
+		6: medB,
+	}
+	uploads := []any{
+		upload(1, "fig.png", len(small), sum(small)),
+		upload(2, "notes.csv", 4, ""),
+		upload(3, "unused.png", len(small), sum(small)),
+	}
+	body := fmt.Sprintf(
+		"![fig](%s/app/download.php?f=aa/long-1&name=fig.png&storage=1)\n[notes](%s/app/download.php?f=aa/long-2&name=notes.csv&storage=1)\n",
+		f.srv.URL, f.srv.URL,
+	)
+	f.routes["experiments/50"] = mustJSON(t, map[string]any{
+		"id": 50, "title": "Skip Images", "content_type": 2, "body": body, "uploads": uploads,
+	})
+
+	limitUploads := []any{
+		upload(4, "unknown_big.png", 0, ""),
+		upload(5, "medA.png", len(medA), ""),
+		upload(6, "medB.png", len(medB), ""),
+	}
+	limitBody := fmt.Sprintf(
+		"![u](%s/app/download.php?f=aa/long-4&name=unknown_big.png&storage=1)\n![a](%s/app/download.php?f=aa/long-5&name=medA.png&storage=1)\n![b](%s/app/download.php?f=aa/long-6&name=medB.png&storage=1)\n",
+		f.srv.URL, f.srv.URL, f.srv.URL,
+	)
+	f.routes["experiments/51"] = mustJSON(t, map[string]any{
+		"id": 51, "title": "Limit Check", "content_type": 2, "body": limitBody, "uploads": limitUploads,
+	})
+	cs := connect(t, f, kr)
+
+	res := call(t, cs, "view_entity", map[string]any{"id": 50, "images": false})
+	if res.IsError {
+		t.Fatal(texts(res))
+	}
+	if len(images(res)) != 0 {
+		t.Fatalf("images=false must inline zero images, got %d", len(images(res)))
+	}
+	for _, id := range []int{1, 2, 3} {
+		if n := f.downloadCount(id); n != 0 {
+			t.Errorf("images=false must not download upload %d, got %d", id, n)
+		}
+	}
+	out := texts(res)
+	for _, want := range []string{
+		"upload_id 1 · fig.png · 64 bytes · referenced in the body; not inlined: images=false\n",
+		"upload_id 2 · notes.csv · 4 bytes · referenced in the body\n",
+		"upload_id 3 · unused.png · 64 bytes · not referenced in the body\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+
+	resTrue := call(t, cs, "view_entity", map[string]any{"id": 50, "images": true})
+	if resTrue.IsError || len(images(resTrue)) != 1 || f.downloadCount(1) != 1 {
+		t.Fatalf("images=true should inline fig.png: err=%v imgs=%d dl=%d", resTrue.IsError, len(images(resTrue)), f.downloadCount(1))
+	}
+
+	resLimit := call(t, cs, "view_entity", map[string]any{"id": 51})
+	if resLimit.IsError {
+		t.Fatal(texts(resLimit))
+	}
+	limitOut := texts(resLimit)
+	for _, want := range []string{
+		"upload_id 4 · unknown_big.png · size unknown · referenced in the body; not inlined: exceeds the 700 KiB inline image limit\n",
+		"upload_id 5 · medA.png · 500.0 KiB · referenced in the body; inlined\n",
+		"upload_id 6 · medB.png · 300.0 KiB · referenced in the body; not inlined: exceeds the 700 KiB image budget; use get_attachment\n",
+	} {
+		if !strings.Contains(limitOut, want) {
+			t.Errorf("missing %q in:\n%s", want, limitOut)
+		}
+	}
+	if len(images(resLimit)) != 1 || f.downloadCount(4) != 1 || f.downloadCount(5) != 1 || f.downloadCount(6) != 0 {
+		t.Fatalf("unexpected downloads/inlines: imgs=%d d4=%d d5=%d d6=%d", len(images(resLimit)), f.downloadCount(4), f.downloadCount(5), f.downloadCount(6))
 	}
 }
 
