@@ -26,7 +26,7 @@
             inherit version;
             src = self;
             subPackages = [ "cmd/elport" ];
-            vendorHash = "sha256-4O+JEklZh/yMfak5BsMjypNbK6pMGWWZ11JNtg8GSh0=";
+            vendorHash = "sha256-L7f9EWnnLCUBMKSxU2bAwtvxbOfj1rKS/qSMeXxGznc=";
             env.CGO_ENABLED = 0;
             ldflags = [
               "-s"
